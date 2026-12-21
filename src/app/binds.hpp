@@ -80,6 +80,7 @@ enum class Command : u8 {
   ResetJs,
   Title,
   Freecam,
+  Equips,
   Count,
 };
 
@@ -161,6 +162,7 @@ inline constexpr std::array<CommandMeta, kCommandCount> kCommandMeta = {{
      kBindNone},
     {Command::Freecam, "bind_freecam", "free camera on/off", CommandGroup::Debug, false, false,
      pack_bind(btn_idx::R, btn_idx::RsUp)},
+    {Command::Equips, "bind_equips", "equips", CommandGroup::Link, false, false, kBindNone},
 }};
 
 // Every row's id must match its index: lookups index kCommandMeta by Command directly.

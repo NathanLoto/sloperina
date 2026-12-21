@@ -454,7 +454,8 @@ bool emit_ui_quads(const UiFrame& frame, const Overlay3DList& ov, i32 tex_w,
   const bool has_ui = frame.menu.visible || frame.watches.visible ||
                       frame.input_display.visible || frame.guide.visible ||
                       frame.log_notices.count > 0 || frame.splash.visible ||
-                      frame.pause_icon.visible || gpu::guide_fading();
+                      frame.pause_icon.visible || frame.quick_pick.visible ||
+                      gpu::guide_fading();
   const f32 fp_px = gpu::compute_fp_px(frame.scale_units, tex_h);
   set_menu_rows_fit(gpu::menu_rows_for(tex_h, fp_px));  // the menu's rows, for the game thread
   if (!has_3d)
@@ -474,7 +475,8 @@ bool emit_ui_quads(const UiFrame& frame, const Overlay3DList& ov, i32 tex_w,
   gpu::emit_pause_icon_gpu(frame.pause_icon, tex_w, tex_h);
   const f32 watches_top = gpu::emit_hud_widgets_gpu(frame, tex_w, tex_h, fp_px, band_op);
   gpu::emit_hud_overlays_gpu(frame, watches_top, tex_w, tex_h, fp_px);
-  gpu::emit_menu_panel_gpu(frame.menu, tex_w, tex_h);  // last: over everything else
+  gpu::emit_menu_panel_gpu(frame.menu, tex_w, tex_h);
+  gpu::emit_quick_pick_gpu(frame.quick_pick, tex_w, tex_h, fp_px);  // last: over everything else
   static constinit bool warned = false;
   if (g_n_quads >= kFrameQuads && !warned) {
     platform::log_printf("gpu drawing: more than %d quads in a frame; the rest left out", static_cast<int>(kFrameQuads));
@@ -502,7 +504,7 @@ void upload_dirty_glyphs(NvnCommandBuffer* cmd) noexcept {
 
 }
 
-// Upload at most 1 newly decoded 64x64 RGBA8 game icon per present frame, from the render slot's own
+// Upload at most 1 newly decoded kIconSizePx-square RGBA8 game icon per present frame, from the render slot's own
 // staging place: the slot's fence is waited before it is used again, so the GPU has copied it by then.
 void upload_one_icon(NvnCommandBuffer* cmd, usize slot) noexcept {
   const u32 cur_icon_ver = game_image_atlas_version();

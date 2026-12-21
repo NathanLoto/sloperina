@@ -117,13 +117,15 @@ enum class GamePic : i32 {
   EyeballFrog,
   EyeDrops,
   ClaimCheck,
+  TunicKokiri,
+  BootsKokiri,
   Count,
 };
 
 inline constexpr usize kGamePicCount = std::to_underlying(GamePic::Count);
 // The pictures of the game's Common UI archive (Pro .. PlateRim), shared index = GamePic - 1.
 inline constexpr usize kSharedPics = std::to_underlying(GamePic::SharedCount) - 1;
-inline constexpr i32 kIconSizePx = 64;
+inline constexpr i32 kIconSizePx = 128;  // as sharp as the game's wheel draws them
 inline constexpr i32 kIconAtlasCols = 10;
 inline constexpr i32 kIconAtlasRows = 10;
 inline constexpr i32 kIconAtlasSlots = kIconAtlasCols * kIconAtlasRows;
@@ -142,7 +144,7 @@ i32 game_image_icon_slot(GamePic pic) noexcept;
 // Normalized alpha bounding box [x0, y0, x1, y1] of a loaded icon slot.
 std::array<f32, 4> game_image_icon_box(GamePic pic) noexcept;
 
-// Returns the 64x64 RGBA8 pixels of a loaded icon, or nullptr if not yet loaded.
+// Returns the kIconSizePx-square RGBA8 pixels of a loaded icon, or nullptr if not yet loaded.
 const u8* game_image_icon_rgba(GamePic pic) noexcept;
 
 // Monotonic counter incremented each time an icon slot is filled.

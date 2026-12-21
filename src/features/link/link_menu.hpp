@@ -11,6 +11,8 @@ class InventoryFeature final : public app::Feature {
 
   std::string_view name() const noexcept override { return "inventory"; }
   void on_frame(bool menu_open) noexcept override;
+  void on_ui_frame(render::UiFrame& ui) noexcept override;
+  void on_settings(app::SettingsVisitor& v) noexcept override;
   void on_menu(app::MenuBuilder& root) noexcept override;
   std::span<const app::FeatureVerb> remote_verbs() const noexcept override;
   bool remote_button(std::string_view args, StringSink& out) noexcept;

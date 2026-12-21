@@ -1671,6 +1671,165 @@ void emit_guide_band_gpu(std::string_view text, i32 tex_w, i32 tex_h, f32 fp, f3
   gpu_fade = 1.0f;
 }
 
+// A row of button glyphs (0: a triangle, up when is_up), each followed by its text, as the game's
+// own prompts: centred on cx with its middle at mid. measure_only: just the width.
+struct HintPart {
+  u32 glyph;
+  bool is_up;
+  std::string_view text;
+};
+f32 hint_row(std::span<const HintPart> parts, f32 cx, f32 mid, f32 text_h, bool measure_only) noexcept {
+  constexpr f32 kTriW = 0.72f, kTriH = 0.6f, kSectionGap = 1.4f;  // in the text's height
+  const i32 em = game_font_em_for_height(FontFace::Regular, static_cast<i32>(text_h + 0.5f));
+  const i32 gem = glyph_em(em);
+  const f32 space = static_cast<f32>(em) * 0.3f, gap = kSectionGap * text_h;
+  const f32 tri_w = kTriW * text_h, tri_h = kTriH * text_h;
+  auto mark_w = [&](const HintPart& p) noexcept {
+    if (p.glyph == 0)
+      return tri_w;
+    const auto* g = game_font_glyph(FontFace::Glyphs, p.glyph, gem);
+    return g ? static_cast<f32>(g->w) : 0.0f;
+  };
+  f32 content = 0.0f;
+  bool first = true;
+  for (const HintPart& p : parts) {
+    if (p.text.empty())
+      continue;
+    content += (first ? 0.0f : gap) + mark_w(p) + space + measure_text(p.text, FontFace::Regular, em);
+    first = false;
+  }
+  if (measure_only)
+    return content;
+  const f32 baseline = mid + cap_height(FontFace::Regular, em) / 2.0f;
+  const GpuColor white = colour(0xFFFFFFu);
+  f32 pen = cx - content / 2.0f;
+  first = true;
+  for (const HintPart& p : parts) {
+    if (p.text.empty())
+      continue;
+    if (!first)
+      pen += gap;
+    first = false;
+    if (p.glyph == 0) {
+      const f32 t = p.is_up ? -1.0f : 1.0f;  // the tip's side
+      push_tri_2d(pen, mid - t * tri_h / 2.0f, pen + tri_w, mid - t * tri_h / 2.0f, pen + tri_w / 2.0f,
+                  mid + t * tri_h / 2.0f, white);
+    } else if (const auto* g = game_font_glyph(FontFace::Glyphs, p.glyph, gem)) {
+      const f32 base = mid - (static_cast<f32>(g->yoff) + static_cast<f32>(g->h) / 2.0f);
+      push_glyph(FontFace::Glyphs, p.glyph, gem, pen - static_cast<f32>(g->xoff), base, white);
+    }
+    pen += mark_w(p) + space;
+    push_run(pen, baseline, p.text, FontFace::Regular, em, white);
+    pen += measure_text(p.text, FontFace::Regular, em);
+  }
+  return content;
+}
+
+// The gz picker (link > equips), drawn as the game's item wheel showing equipment: the kind's name on
+// a band at the top with a dot per kind and the controls (as the game's prompts, d-pad up/down
+// naming the next kinds), a row of boxes with the picked one at the centre of the
+// screen in a white frame between chevrons, the one worn on gold, the picked one's name large under
+// the row (and why it can't be picked). Over the game: the game isn't paused or blurred.
+void emit_quick_pick_gpu(const QuickPickFrame& pick, i32 tex_w, i32 tex_h, f32 fp) noexcept {
+  if (!pick.visible || pick.count == 0)
+    return;
+  // as the wheel, in the screen's height
+  constexpr f32 kBandY = 0.214f, kBandTextH = 0.027f, kDotsY = 0.240f, kDotR = 0.0045f, kHintH = 0.022f;
+  constexpr f32 kRowY = 0.47f, kBox = 0.137f, kStep = 0.212f, kFrame = 0.0045f, kPicked = 1.06f;
+  constexpr f32 kNameY = 0.676f, kNameH = 0.05f, kNoteH = 0.024f, kFaintAlpha = 0.3f;
+  constexpr u32 kBoxRgb = 0x2A2118u, kBoxEdgeRgb = 0x15100Bu, kBoxLineRgb = 0x4A3C2Au;
+  constexpr u32 kGoldRgb = 0xB48C3Cu, kGoldEdgeRgb = 0xD2AE5Fu;
+  fp_px = fp;
+  g_scale = static_cast<i32>(fp * static_cast<f32>(kScaleOne) + 0.5f);
+  const f32 w = static_cast<f32>(tex_w), h = static_cast<f32>(tex_h);
+  const int n = std::min<int>(pick.count, static_cast<int>(kQuickPickMax));
+  const int sel = std::min<int>(pick.selected, n - 1);
+  gpu_fade = 1.0f;
+  const GpuColor white = rgb_to_gpu(0xFFFFFFu, 1.0f);
+
+  // the band at the top: the kind, a dot per kind (filled: this one), and the controls
+  {
+    const std::string_view title(pick.title.data());
+    const i32 em = game_font_em_for_height(FontFace::Regular, static_cast<i32>(kBandTextH * h + 0.5f));
+    const f32 tw = measure_text(title, FontFace::Regular, em);
+    const f32 text_h = kBandTextH * h, hint_h = kHintH * h;
+    const std::array<HintPart, 6> parts = {{{glyph::kDpadLeftRight, false, std::string_view(pick.hint_move.data())},
+                                            {glyph::kBtnA, false, std::string_view(pick.hint_pick.data())},
+                                            {glyph::kBtnB, false, std::string_view(pick.hint_leave.data())},
+                                            {glyph::kMinus, false, std::string_view(pick.hint_options.data())},
+                                            {glyph::kDpadUp, false, std::string_view(pick.hint_up.data())},
+                                            {glyph::kDpadDown, false, std::string_view(pick.hint_down.data())}}};
+    const f32 hint_w = hint_row(parts, 0.0f, 0.0f, hint_h, true);
+    const f32 fade = 2.5f * text_h;
+    const f32 hint_mid = kDotsY * h + 2.6f * hint_h;
+    const f32 top = kBandY * h - text_h * 1.1f, bottom = hint_mid + hint_h * 1.1f;
+    const f32 bw = std::max({tw, hint_w, 0.16f * h}) + 2.0f * fade;
+    draw_band((w - bw) / 2.0f, top, bw, bottom - top, fade, fade, 0.0f, 0.0f, 0.7f);
+    push_run((w - tw) / 2.0f, kBandY * h + cap_height(FontFace::Regular, em) / 2.0f, title, FontFace::Regular,
+             em, white);
+    if (pick.pages > 1) {
+      const f32 r = kDotR * h, dstep = 4.0f * r;
+      const f32 x0 = w / 2.0f - dstep * static_cast<f32>(pick.pages - 1) / 2.0f;
+      for (int i = 0; i < pick.pages; ++i)
+        draw_disc(x0 + dstep * static_cast<f32>(i), kDotsY * h, i == pick.page ? r : r * 0.7f,
+                  rgb_to_gpu(i == pick.page ? 0xFFFFFFu : 0x9A968Eu, 1.0f));
+    }
+    (void)hint_row(parts, w / 2.0f, hint_mid, hint_h, false);
+  }
+
+  // the boxes, the picked one at the centre
+  const f32 box = kBox * h, step = kStep * h, cy = kRowY * h, edge = std::max(1.0f, 0.12f * kFrame * h * 4.0f);
+  auto outline = [](f32 x, f32 y, f32 bw, f32 bh, f32 t, GpuColor c) noexcept {
+    push_rect(x, y, bw, t, c);
+    push_rect(x, y + bh - t, bw, t, c);
+    push_rect(x, y + t, t, bh - 2.0f * t, c);
+    push_rect(x + bw - t, y + t, t, bh - 2.0f * t, c);
+  };
+  for (int i = 0; i < n; ++i) {
+    const bool picked = i == sel;
+    const f32 size = picked ? box * kPicked : box;
+    const f32 cx = w / 2.0f + static_cast<f32>(i - sel) * step;
+    if (cx + size / 2.0f < 0.0f || cx - size / 2.0f > w)
+      continue;
+    const f32 x = cx - size / 2.0f, y = cy - size / 2.0f;
+    const bool worn = i + 1 == pick.worn_plus1;
+    push_rect(x, y, size, size, rgb_to_gpu(worn ? kGoldRgb : kBoxRgb, worn ? 0.95f : 0.9f));
+    outline(x, y, size, size, edge * 1.5f, rgb_to_gpu(worn ? kGoldEdgeRgb : kBoxEdgeRgb, 1.0f));
+    const f32 inset = size * 0.06f;
+    outline(x + inset, y + inset, size - 2.0f * inset, size - 2.0f * inset, edge * 0.6f,
+            rgb_to_gpu(worn ? kGoldEdgeRgb : kBoxLineRgb, 0.8f));
+    const GamePic pic = pick.pics[static_cast<usize>(i)];
+    if (pic != GamePic::None) {  // nothing: an empty box, as the wheel's
+      gpu_fade = ((pick.dim >> i) & 1u) ? kFaintAlpha : 1.0f;
+      draw_picture(pic, cx, cy, size * 0.86f, size * 0.86f);
+      gpu_fade = 1.0f;
+    }
+    if (picked) {
+      const f32 t = kFrame * h;
+      outline(x - t * 0.5f, y - t * 0.5f, size + t, size + t, t, white);
+      const f32 ch = size * 0.24f;
+      chevron(kLeft, ch, x - size * 0.2f, cy, white);
+      chevron(kRight, ch, x + size * 1.2f, cy, white);
+    }
+  }
+
+  // the picked one's name, large, with a shadow; then its note
+  const std::string_view name(pick.names[static_cast<usize>(sel)].data());
+  const i32 name_em = game_font_em_for_height(FontFace::Bold, static_cast<i32>(kNameH * h + 0.5f));
+  const f32 nw = measure_text(name, FontFace::Bold, name_em), sh = std::max(1.0f, 0.003f * h);
+  const f32 nb = kNameY * h + cap_height(FontFace::Bold, name_em) / 2.0f;
+  push_run((w - nw) / 2.0f + sh, nb + sh, name, FontFace::Bold, name_em, rgb_to_gpu(0x000000u, 0.55f));
+  push_run((w - nw) / 2.0f, nb, name, FontFace::Bold, name_em,
+           rgb_to_gpu(((pick.dim >> sel) & 1u) ? kDimRgb : 0xFFF6E6u, 1.0f));
+  if (pick.note[0] != '\0') {
+    const std::string_view note(pick.note.data());
+    const i32 note_em = game_font_em_for_height(FontFace::Regular, static_cast<i32>(kNoteH * h + 0.5f));
+    const f32 tw = measure_text(note, FontFace::Regular, note_em);
+    push_run((w - tw) / 2.0f, nb + 1.9f * kNoteH * h, note, FontFace::Regular, note_em, rgb_to_gpu(kDimRgb, 1.0f));
+  }
+}
+
+
 void emit_menu_panel_gpu(const TextPanel& panel, i32 tex_w, i32 tex_h) noexcept {
   if (!panel.visible || panel.rows == 0)
     return;

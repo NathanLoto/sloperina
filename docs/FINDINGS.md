@@ -609,6 +609,101 @@ Objects:
   (151 zones in 49 maps, all boxes). features/link/levitate.cpp ends levitation (and walk through walls hands collision back) while
   Link's middle is within 0.5 of one, and refuses L3 there. Doors entered with A aren't in this list.
 
+### The item wheel (ShortCut_00) showing swords and shields
+
+**Removed (21/12/2026):** link > equips no longer uses the game's wheel (too buggy in practice:
+stale icons, borrowed entries, input juggling). Its hooks, patch stubs (patch version back to 7) and
+offsets were taken out; gz draws its own picker in the wheel's style instead. The notes below are
+kept as research, should the wheel be tried again. The equip fields (`PlayerStatus.Equip<slot>`,
+HeadArmor `0x59D9C7B3`) and the icon texture notes still apply.
+
+
+link > equips (picker: game's L/R wheel) opens the game's own wheel with the owned swords or shields,
+and equips the one picked (2026-12-21, patch v8; 1.1.1 offsets, 1.0.0 in `builds.hpp`).
+
+- **List:** the wheel's manager M = `**(main+0x4C7E0D0)`. Its list builder `main+0xA6E0D0(M, category,
+  sort)` ignores the category, walks the pouch's tab 0 and keeps the entries its filter `0x596AF0` passes:
+  count u32 `M+0x498`, capacity `+0x49C`, node pointers `+0x4A0`, a free list `+0x4A8`. A node is a u64,
+  low: the entry's index in tab 0, high: a second value. The "is openable" query `0x32FEFA0` runs the
+  builder and needs two or more entries.
+- **Hook:** the patch branches from `0xA6E250` (`add x0, x19, x24`, after the loop) to a cave stub that
+  calls the module with x19 = M. A list changed a frame later (from on_frame) is ignored: the screen
+  copies it in the same frame.
+- **Pouch tabs:** `main+0xA6F690(M, tab)`, from P = `[[M+8]+0x150]`. 0: items `P+0xB0` (the only one the
+  wheel reads), 1: equipment `P+0x60` (swords, shields, tunics, masks, boots, stone of agony...),
+  2: ocarinas, 3: medallions, 4: stones, 5: upgrades, 6: misc. A header holds its slot pointer array at
+  `+0x10`. Entry: `0xA6EF20(M, tab, i, int*, int*)`, name `0xA4C0(item)` (-> {char*}), info
+  `0x58ED10(name record)`, list size `0x1A20`. Debug verb: `pouchtab <tab>`.
+- **Icon textures (`UI/Tex/Icon/<item>.bntx.zs`):** 341×341 ASTC 4×4 sRGB, one mip, block-linear
+  (block height 16 GOBs); shadows (`IconSh/<item>_Sh`) 205×205, a blurred black silhouette. Within
+  a 512-byte GOB the Switch 2's order is bit 4 y0, 5 y1, 6 x4, 7 y2, 8 x5 (the Switch 1's is y0, x4,
+  y1, y2, x5): found by decoding the icons both ways. Each file is one zstd frame with **no
+  dictionary** (unlike most `.zs` files, which use `ZsDic.pack.zs`). gz's icon reader
+  (`render/game_image.cpp`) takes ASTC 4×4 only, so a new icon must be ASTC:
+  `tools/iconrender/astc.py` encodes one (a block's RGBA endpoints along its colours' main axis,
+  2-bit weights; block mode `0x42`: 4×4 grid, weights 0..3). `ResourceSizeTable...rsizetable` lists
+  every icon by CRC32 of its path without `.zs`; a new file has no entry, which doesn't matter to gz
+  (it reads the file itself).
+- **Kinds:** swords, shields, tunics, boots, masks and the lens of truth (tab 1) and ocarinas (tab 2:
+  which ocarina Link owns, as link > inventory's choice; no ocarina takes it away, and is always
+  last). The worn fields are `PlayerStatus.Equip<slot>`: Weapon, Shield, Armor (tunic), Boot,
+  Ocarina, Arrow, and HeadArmor (`0x59D9C7B3`: a mask or `Armor_GlassTruth`, the head slot; found by
+  hashing candidates against the live save). `EquipOcarina` stays empty with ocarinas held. A tab's header (`0xA6F690(M, tab)`) holds its
+  slot array at `+0x10`, so any tab's entries can be swapped in. The pouch lists gear it holds none of
+  (`PouchData.<item>.StockNum` 0, `IsGet.<item>` off: a Biggoron's sword not got), and the wheel
+  sets no icon for one (its box keeps the last icon drawn there: the Hammer's, say). So every choice the pouch
+  doesn't hold (listed or not), and the empty box, is a spare entry renamed while the wheel shows
+  it: one no wheel offers (bombs, nuts, the stone of agony; not bottles), held ones first, and in the
+  items tab only past the first entries (those are swapped out for the wheel's). The item info is
+  looked up by the new name, so the icon and title are the choice's. Untested whether a spare the
+  pouch holds none of draws its icon. The Kokiri boots are no item (worn: none) and have no icon: they're the boots' empty box, first,
+  shown as `Item_Melody_StormSong` (a song: no icon of its own; gz's picker shows it as
+  `GamePic::BootsKokiri`) with an icon the mod's romfs gives it
+  (`UI/Tex/Icon/Item_Melody_StormSong.bntx.zs`, `IconSh/..._Sh`), rendered from Link's model by
+  `tools/iconrender/kokiri_boots.py` from the player's dump (game-derived, so not in the release;
+  without it the box is empty, as the others).
+  The Kokiri tunic (`Armor_Adult_Normal`, kind DefaultArmor) gets no icon on the wheel under its own
+  name though `UI/Tex/Icon/Armor_Adult_Normal` exists; while shown, its name record is renamed
+  `Obj_Armor_Child_Normal` (the same green tunic's icon), its title and pick mapped back. Switching
+  skips a kind with fewer than two to show (the game won't open it).
+- **Showing equipment:** swapping whole tab headers stops the wheel opening. Swapping the first k slot
+  pointers of tab 0 with the sword slots works. Each entry is drawn only if its info's button name
+  (`info+0x28`) is one of the 55 assignable buttons (`0xA714E8`), and a sword's is empty, so each gets a
+  stand-in while shown. The one worn comes first (none worn: the empty box), then the rest by type
+  (Kokiri, Master, Giant's Knife, Biggoron; Deku, Hylian, Mirror), then the empty box. The wheel opens
+  on, and marks gold, the item on R if it's in the list, else the first entry (R set to an entry's
+  stand-in doesn't move the gold box), so the worn one, first, is the one it opens on. The button sets the panel's layout animation frame (panel+0x60, jump table
+  `main+0x3F14AEC` in `0xA73060`), which sizes the icon: masks, boots and lures have none and draw larger
+  than the box, the Deku Nut's makes a sword tiny, the trade items' (WeirdEgg, PocketEgg... ClaimCheck,
+  frames 9–22) fit swords and shields in the box. "FishingRod" brings up a use guide.
+- **Switching (d-pad or stick up/down; the stick read from its position too, as a remote script's
+  stick sets no button bits):** gz draws, after "A to pick, L to leave" on its band, a triangle up
+  and the wheel up switches to, and one down. The module gives the game B (R still held: the wheel closes picking
+  nothing), lets go of R for 6 frames, then opens it again with the other kind. The game's guide says
+  only "Select": gz draws its band under it. A (hidden from the game) lets go of R, so the wheel
+  picks; L (hidden too) gives B with R held, so it closes picking nothing, as B does.
+- **The empty box (un-equip), last:** a panel's icon is set (`0xA73060` -> `0xA73480`, the texture
+  `UI/Tex/Icon/<item name>`) only for an entry whose button is recognised; otherwise (no button, an
+  empty name, an unknown item) the panel keeps the icon it last showed, in practice the previous
+  wheel's first entry. So the box is a spare equipment entry renamed, while shown, to
+  `Item_Melody_ZeldaLullaby`: a real item (it has an item info, given a stand-in button) with no icon
+  texture, so the panel's icon is emptied. The wheel's panels aren't the pause menu's item grid
+  (vtable `0x4BE1538`, the one a screen scan finds; `0x4BEBAA8`'s +0x308 is that grid too).
+- **Title:** `0x33C8F50(screen, i)` looks the entry's name up as `ActorMsg/PouchContent` `<name>_Name`
+  (`0xA6A950`; not found: "MsgNotFound") into a message {char*, u32 length, u64 id; id -1: the char*
+  is the text}, and sets `T_Name`. A third stub at `0x33C90CC` (after the lookup) gives the module the
+  message (sp+0x18) and the name (x29+0x18), so the empty box reads "No Sword" / "No Shield". No
+  message in PouchContent is empty or reads "none".
+- **Picking:** the wheel picks when R is let go and B cancels. The close `0x33C98F0` assigns the item
+  named by the screen's string `+0x2B0` to the button. A second stub at `0x33C996C`
+  (`ldr x8, [x19, #0x2b0]`, x19 = the screen) lets the module read the pick and empty the string, so the
+  game assigns nothing. Even then, and on B, the game leaves a stand-in on R: it's put back. Opened from
+  the menu: GameData `UI_IsNeedOpenShortCut` = true, with the module holding R through the input
+  arbitrator's `test_buttons` until the wheel closes; L (hidden from the game) lets go of R.
+- **Stubs:** cave offsets 0x360 (list), 0x380 (close), 0x3A0 (title): after the trail stub, inside 1.0.0's
+  0x600-byte cave; slots after the trail slot. 1.0.0 sites by masked signature (`builds.hpp`), checked
+  statically but not run in 1.0.0.
+
 ## 6. Things that do not work
 
 - **Using character 0x7F for an icon:** menu, log, splash, and input panels already use it as an

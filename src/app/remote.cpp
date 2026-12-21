@@ -22,7 +22,9 @@
 #include "game/link.hpp"
 #include "game/nav_state.hpp"
 #include "game/pause_mgr.hpp"
+#include "platform/fs.hpp"
 #include "platform/input.hpp"
+#include "platform/memory.hpp"
 #include "platform/log.hpp"
 #include "render/nvn_hook.hpp"
 
@@ -473,6 +475,51 @@ bool verb_texdump(std::string_view args, StringSink& out) noexcept {
   return reply_printf(out, texture != 0, "texdump %#llx", static_cast<unsigned long long>(texture));
 }
 
+// "dumpmain [hex size]": main's readable regions from its base up to base + size (default 0x6000000)
+// written to sloperinaGZ/main-dump.bin at their offsets from the base, gaps left as zeros, for
+// disassembly (exefs main is compressed). The game waits while it's written.
+bool verb_dumpmain(std::string_view args, StringSink& out) noexcept {
+  const auto& env = game::active_env();
+  if (!env)
+    return reply_err(out, "dumpmain: the game isn't known");
+  std::string_view rest = args;
+  u64 size = parse_hex_prefix(take_word(rest));
+  if (size == 0)
+    size = 0x6000000u;
+  auto& fs = platform::sd_fs();
+  constexpr auto kPath = platform::sd_path<"main-dump.bin">();
+  (void)fs.delete_file(kPath);
+  auto file = fs.create_file(kPath, 0).has_value()
+                  ? fs.open_scoped_file(kPath, platform::OpenMode::Write | platform::OpenMode::AllowAppend)
+                  : Err(platform::FsError::IoError);
+  if (!file.has_value())
+    return reply_err(out, "dumpmain: can't make ", kPath);
+  const uptr base = env.main_base;
+  u64 written = 0;
+  u32 regions = 0;
+  bool failed = false;
+  platform::for_each_region(base, base + static_cast<uptr>(size), platform::MemPerm::Read,
+                            [&](const platform::Region& r) noexcept {
+                              const uptr from = std::max(r.base, base);
+                              const uptr to = std::min(r.end(), base + static_cast<uptr>(size));
+                              if (to <= from)
+                                return true;
+                              if (!file->write_at(static_cast<i64>(from - base), platform::span_at(from, to - from))
+                                       .has_value()) {
+                                failed = true;
+                                return false;
+                              }
+                              written += to - from;
+                              ++regions;
+                              return true;
+                            });
+  platform::log_printf("dumpmain: %u regions, %llu bytes from %#lx%s", regions,
+                       static_cast<unsigned long long>(written), static_cast<unsigned long>(base),
+                       failed ? " (a write failed)" : "");
+  return reply_printf(out, !failed, "dumpmain %u regions %llu bytes base %#lx", regions,
+                      static_cast<unsigned long long>(written), static_cast<unsigned long>(base));
+}
+
 // "event <name> [here | actor <name> | at <x> <y> <z> [facing]]": the event started by its name
 // (an RSDB EventSetting row), with a starter whose place the event puts its StarterPos actors at.
 bool verb_event(std::string_view args, StringSink& out) noexcept {
@@ -627,10 +674,11 @@ bool verb_actors(std::string_view args, StringSink& out) noexcept {
   return reply_printf(out, true, "%d actors within %d m", static_cast<int>(n), radius);
 }
 
-constexpr std::array<RemoteVerb, 7> kVerbs{{
+constexpr std::array<RemoteVerb, 8> kVerbs{{
     {"echo", verb_echo},
     {"pausetype", verb_pausetype},
     {"texdump", verb_texdump},
+    {"dumpmain", verb_dumpmain},
     {"event", verb_event},
     {"flag", verb_flag},
     {"str", verb_str},

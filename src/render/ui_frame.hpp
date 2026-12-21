@@ -205,10 +205,35 @@ struct SplashState {
   std::array<char, 96> prompt{};
 };
 
+// A row of the game's pictures to pick one from, as the game's L/R quick menus show the items
+// (link > equips with the gz picker), drawn as the game's wheel over the running game.
+inline constexpr usize kQuickPickMax = 16;
+struct QuickPickFrame {
+  bool visible = false;
+  u8 count = 0;
+  u8 selected = 0;
+  u8 worn_plus1 = 0;  // the choice worn now plus one, 0: none of them (zero: UiFrame stays in .bss)
+  u16 dim = 0;     // bit i: choice i can't be picked (drawn faint)
+  std::array<GamePic, kQuickPickMax> pics{};  // GamePic::None: a cross (nothing)
+  std::array<std::array<char, 32>, kQuickPickMax> names{};
+  std::array<char, 48> note{};  // under the name (why it can't be picked), or empty
+  std::array<char, 32> title{};  // above the row: the kind of gear
+  u8 page = 0;   // the kind's dot of `pages` under the title
+  u8 pages = 0;
+  // the controls, under the dots: d-left/right, A, B, minus, d-up and d-down's texts
+  std::array<char, 32> hint_move{};  // d-left/right
+  std::array<char, 32> hint_pick{};
+  std::array<char, 32> hint_leave{};
+  std::array<char, 32> hint_options{};  // minus
+  std::array<char, 32> hint_up{};
+  std::array<char, 32> hint_down{};
+};
+
 struct UiFrame {
   f32 opacity = 0.0f;
   i32 scale_units = 0;
   TextPanel menu{};
+  QuickPickFrame quick_pick{};
   WatchFrame watches{};
   LogFrame log_notices{};
   InputDisplayFrame input_display{};

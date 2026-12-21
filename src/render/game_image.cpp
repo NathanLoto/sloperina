@@ -20,7 +20,7 @@
 // BNTX with one ASTC 4x4 texture of that name (341 to 1366 pixels square). Each is decoded as it's
 // read (its blocks put in their places: GOBs of 64 bytes x 8 rows, stacked 2^layout[0] high in
 // each column of them; on the Switch 2 a GOB's 16-byte sectors go row 0-1 / column / row 2 /
-// column 1) and shrunk to 64 pixels square into its slot of the icons' atlas.
+// column 1) and shrunk to kIconSizePx (128) pixels square into its slot of the icons' atlas.
 //
 // The game's heap is small. Decoding the archive takes about 15 MB of it for a few seconds (its
 // 8 MiB window above all, taken at the start with what the decoder needs), so it can't run out
@@ -188,6 +188,8 @@ constexpr std::array<std::string_view, kRomfsIconCount> kIconNames = {{
     "Item_EyeballFrog",             // EyeballFrog
     "Item_EyeDrop",                 // EyeDrops
     "Item_ClaimCheck",              // ClaimCheck
+    "Obj_Armor_Child_Normal",       // TunicKokiri (the wheel's Kokiri tunic)
+    "Item_Melody_StormSong",        // BootsKokiri: the mod's romfs icon (tools/iconrender), else none
 }};
 
 // picture i's name (shared, then the icons' files and textures)
@@ -251,7 +253,7 @@ struct IconMeta {
 };
 constinit std::array<IconMeta, kIconAtlasSlots> g_slots{};
 constinit std::array<std::array<u8, 4>, kIconAtlasSlots> g_boxes{};  // covered parts, in a slot's pixels
-constinit GameBuf g_icon_pixels{};  // the atlas: kIconAtlasSlots slots of 64 x 64 RGBA, slot after slot
+constinit GameBuf g_icon_pixels{};  // the atlas: kIconAtlasSlots slots of kIconSizePx-square RGBA, slot after slot
 constinit std::atomic<u32> g_atlas_version{0};
 constinit IconBits g_icons_todo = kAllIcons;  // not read yet, or to try again
 constinit IconBits g_icons_filled = 0, g_icons_lost = 0;
