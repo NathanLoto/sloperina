@@ -68,3 +68,11 @@ inline constexpr u32 kGameFps = 60;
   if (!_gz_res_##var.has_value())          \
     return ::gz::Err(_gz_res_##var.error()); \
   auto var = std::move(*_gz_res_##var)
+
+// Returns the error of a Result<void, E> expression, if it holds one.
+#define GZ_TRY_VOID(expr)                    \
+  do {                                       \
+    auto _gz_res = (expr);                   \
+    if (!_gz_res.has_value())                \
+      return ::gz::Err(_gz_res.error());     \
+  } while (0)

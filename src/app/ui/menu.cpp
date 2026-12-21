@@ -18,7 +18,7 @@ namespace gz::app {
 namespace {
 
 constexpr usize kMinVisibleRows = 6;
-constexpr usize kMaxVisibleRows = 26;  // the menu's grid
+constexpr usize kMaxVisibleRows = render::kPanelRows;
 // The menu's grid in cells: items (and the hint) start at kItemCol; hints wrap at the panel's width,
 // but at least kHintMinW wide, in at most kHintMaxRows rows; the breadcrumb takes at most
 // kTitleMaxRows rows.

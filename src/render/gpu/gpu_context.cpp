@@ -457,7 +457,7 @@ bool emit_ui_quads(const UiFrame& frame, const Overlay3DList& ov, i32 tex_w,
                       frame.pause_icon.visible || frame.quick_pick.visible ||
                       gpu::guide_fading();
   const f32 fp_px = gpu::compute_fp_px(frame.scale_units, tex_h);
-  set_menu_rows_fit(gpu::menu_rows_for(tex_h, fp_px));  // the menu's rows, for the game thread
+  set_menu_rows_fit(gpu::menu_rows_for(tex_h, fp_px, frame.menu.menu_position));  // the menu's rows, for the game thread
   if (!has_3d)
     scene_depth_ask_bars({});  // no bars: scene depth stops looking for the last ones
   if (!has_ui && !has_3d)

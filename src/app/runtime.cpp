@@ -143,6 +143,10 @@ constexpr std::array<std::string_view, 4> kSizeOptions = {
 };
 constexpr std::array<i32, 4> kSizeValues = {0, 32, 40, 48};
 
+constexpr std::array<std::string_view, static_cast<usize>(gz::render::MenuPosition::COUNT)> kMenuPositionOptions = {
+  "top-left", "top-right", "bottom-left", "bottom-right", "centered", "under d-pad", "under ZR",
+};
+
 constexpr std::array<std::string_view, 11> kOpacityOptions = {
     "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%",
 };
@@ -237,6 +241,14 @@ void build_menu_settings(MenuBuilder& ms_sub) noexcept {
           [](i32 i) noexcept { core_settings().menu_scale = kSizeValues[static_cast<usize>(i)]; },
           kSizeOptions, {})
       .hint("text size of the menu, watches and log (auto: for the screen)")
+      .choice(
+          "menu position",
+          []() noexcept { return static_cast<i32>(std::to_underlying(core_settings().menu_position)); },
+          [](i32 i) noexcept {
+            if (i >= 0 && static_cast<usize>(i) < kMenuPositionOptions.size())
+              core_settings().menu_position = static_cast<render::MenuPosition>(i);
+          },
+          kMenuPositionOptions, {})
       .choice(
           "background opacity",
           []() noexcept { return std::clamp(core_settings().menu_opacity / 10, 0, 10); },
@@ -795,6 +807,7 @@ void publish_ui_frame(MenuSystem& ms) noexcept {
     ui::osk().render(ui_buf.menu);
   else
     ms.render(ui_buf.menu, cs.menu_scale);
+  ui_buf.menu.menu_position = cs.menu_position;
   for_each_feature([&](Feature& f) { f.on_ui_frame(ui_buf); });
 
   // The splash in the notices' place while it's shown (they wait behind it, not ageing), even with

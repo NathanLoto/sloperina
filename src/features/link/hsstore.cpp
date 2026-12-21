@@ -10,6 +10,7 @@
 #include "core/string.hpp"
 #include "game/actors.hpp"
 #include "game/env.hpp"
+#include "game/hookshot.hpp"
 #include "game/link.hpp"
 #include "game/offsets.hpp"
 #include "platform/log.hpp"
@@ -35,28 +36,12 @@ namespace gz::features {
 
 namespace {
 
-constexpr u32 kComponentsAi = 0x3D8;
-constexpr u32 kAiBuckets = 0x20;
-constexpr u32 kAiBucketCount = 0x2C;
-constexpr usize kBucketSize = 0x38;
-constexpr u32 kBucketRecords = 0x10;
-constexpr usize kRecordSize = 0xF8;
-constexpr u32 kMaxBuckets = 64;
+using game::hsoff::kRecActive;
+using game::hsoff::kRecReady;
+using game::hsoff::kRecStart;
+using game::hsoff::kRecState;
+using game::hsoff::kRecTarget;
 
-struct Weapon {
-  u32 key;
-  const char* name;
-};
-constexpr std::array<Weapon, 2> kWeapons{{
-    {0xAD28A0F2u, "longshot"},
-    {0x9472DF51u, "hookshot"},
-}};
-
-constexpr u32 kRecStart = 0xA0;  // Vec3: where the shot started (Link's hand)
-constexpr u32 kRecTarget = 0xAC;
-constexpr u32 kRecActive = 0xD8;
-constexpr u32 kRecState = 0xDE;
-constexpr u32 kRecReady = 0xE0;
 constexpr usize kHSize = 0x1D20;
 
 // The medium hit, as a bomb left it in H (1.0).
@@ -107,25 +92,7 @@ constexpr u32 kColHookIdle = 0xFF999999u;  // grey: a hook put away, where it wa
 constexpr u32 kColHookAim = 0xFFFF4D4Du;   // red: the shot's start and aimed spot
 
 uptr weapon_record(u32 key) noexcept {
-  const auto& env = game::active_env();
-  if (!env)
-    return 0;
-  const uptr actor = game::link_actor();
-  const uptr ai = actor ? env.follow(actor, {game::off::kActorComponents, kComponentsAi}).value_or(0) : 0;
-  const auto count = ai ? env.read_opt<u32>(ai + kAiBucketCount) : std::nullopt;
-  if (!count.has_value() || !*count || *count > kMaxBuckets)
-    return 0;
-  const uptr buckets = env.follow(ai, {kAiBuckets}).value_or(0);
-  if (!buckets || !env.mem->is_mapped(buckets, *count * kBucketSize, platform::MemPerm::Read))
-    return 0;
-  for (u32 i = 0; i < *count; ++i) {
-    const uptr b = buckets + i * kBucketSize;
-    if (env.read_or<u32>(b) != key || env.read_or<u32>(b + 8) == 0)
-      continue;
-    const uptr rec = env.read_ptr(b + kBucketRecords);
-    return rec && env.mem->is_mapped(rec, kRecordSize, platform::MemPerm::Read) ? rec : 0;
-  }
-  return 0;
+  return game::hookshot_weapon_record(game::active_env(), key);
 }
 
 u8 u8_at(uptr a) noexcept { return game::active_env().read_or<u8>(a); }
@@ -232,9 +199,40 @@ int HsStoreFeature::have() const noexcept {
   return have;
 }
 
+bool HsStoreFeature::storage_held(u32 weapon_key) const noexcept {
+  for (usize i = 0; i < game::kHookshotWeapons.size(); ++i) {
+    if (game::kHookshotWeapons[i].key == weapon_key)
+      return track_[i].have > 0;
+  }
+  return false;
+}
+
 bool HsStoreFeature::force_available() const noexcept {
   const auto& env = game::active_env();
   return env && env.build->hs_hit_vt.has_value();
+}
+
+bool HsStoreFeature::set_storage_available() const noexcept {
+  return game::hookshot_apply_supported(game::active_env());
+}
+
+void HsStoreFeature::sync_storage_state(u32 weapon_key, bool stored) noexcept {
+  for (usize i = 0; i < game::kHookshotWeapons.size(); ++i) {
+    if (game::kHookshotWeapons[i].key != weapon_key)
+      continue;
+    Track& w = track_[i];
+    w.stored = stored;
+    w.have = stored ? 1 : 0;
+    w.last_active = false;
+    w.shot_on = false;
+    break;
+  }
+}
+
+Result<void, game::HookshotError> HsStoreFeature::set_storage_at(Vec3 pos) noexcept {
+  GZ_TRY(key, game::set_hookshot_storage_at(game::active_env(), pos));
+  sync_storage_state(key, true);
+  return {};
 }
 
 std::optional<HookshotState> HsStoreFeature::read_state() const noexcept {
@@ -243,7 +241,7 @@ std::optional<HookshotState> HsStoreFeature::read_state() const noexcept {
     return std::nullopt;
   HookshotState hs{};
   hs.stored = h > 0;
-  for (const Weapon& w : kWeapons) {
+  for (const auto& w : game::kHookshotWeapons) {
     if (const uptr rec = weapon_record(w.key)) {
       hs.active = u8_at(rec + kRecActive) != 0;
       hs.hook_state = u8_at(rec + kRecState);
@@ -256,8 +254,8 @@ std::optional<HookshotState> HsStoreFeature::read_state() const noexcept {
 
 void HsStoreFeature::weapon_frame(usize i) noexcept {
   Track& w = track_[i];
-  const char* name = kWeapons[i].name;
-  const uptr rec = weapon_record(kWeapons[i].key);
+  const char* name = game::kHookshotWeapons[i].name;
+  const uptr rec = weapon_record(game::kHookshotWeapons[i].key);
   if (!rec) {
     w.have = -1;
     w.last_active = w.shot_on = false;
@@ -317,8 +315,8 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
 void HsStoreFeature::hook_track_frame() noexcept {
   bool active = false;
   uptr rec = 0;
-  for (usize i = 0; i < kWeapons.size() && !active; ++i) {
-    rec = weapon_record(kWeapons[i].key);
+  for (usize i = 0; i < game::kHookshotWeapons.size() && !active; ++i) {
+    rec = weapon_record(game::kHookshotWeapons[i].key);
     active = rec && u8_at(rec + kRecActive) != 0;
   }
   if (!active) {
@@ -338,7 +336,7 @@ void HsStoreFeature::hook_track_frame() noexcept {
 }
 
 void HsStoreFeature::on_frame(bool /*menu_open*/) noexcept {
-  for (usize i = 0; i < kWeapons.size(); ++i)
+  for (usize i = 0; i < game::kHookshotWeapons.size(); ++i)
     weapon_frame(i);
   hook_track_frame();
 }
@@ -387,8 +385,8 @@ void HsStoreFeature::on_overlay(render::Overlay3D& ov) noexcept {
   // each weapon's start and aimed spot, while a shot runs or storage holds it
   Vec3 start{};
   bool have_start = false;
-  for (usize i = 0; i < kWeapons.size(); ++i) {
-    const uptr rec = weapon_record(kWeapons[i].key);
+  for (usize i = 0; i < game::kHookshotWeapons.size(); ++i) {
+    const uptr rec = weapon_record(game::kHookshotWeapons[i].key);
     if (!rec || !(u8_at(rec + kRecActive) || track_[i].have > 0))
       continue;
     const Vec3 a = vec_at(rec + kRecStart);

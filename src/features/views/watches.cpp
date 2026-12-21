@@ -25,6 +25,7 @@
 #include "features/views/airwall.hpp"
 #include "features/views/drownview.hpp"
 #include "features/views/interactview.hpp"
+#include "features/views/voidmap.hpp"
 #include "game/camera.hpp"
 #include "game/env.hpp"
 #include "game/gamedata.hpp"
@@ -51,7 +52,8 @@ constexpr std::array<std::string_view, kBuiltinWatchCount> kLabels = {{
     "y speed",     "camera angle", "camera pitch", "camera dist", "input",       "stick",
     "lag",         "timer",       "frame",        "map",         "air wall",    "jump height",
     "safety",      "safety flags", "time of day",  "door closes", "drown timer", "fade timer",
-    "respawn in",  "drown state", "respawn x",    "respawn y",   "respawn z",
+    "respawn in",  "drown state", "respawn x",    "respawn y",   "respawn z",   "void phase",
+    "voided phase",
 }};
 
 constexpr std::array<W, 7> kDefaultList = {W::X, W::Y, W::Z, W::Facing, W::Speed, W::CameraAngle,
@@ -77,6 +79,7 @@ constexpr std::array<Kind, kBuiltinWatchCount> kKindOf = {{
     kFloat, kFloat, kFloat, kAngle, kAngle, kFloat, kFloat, kAngle, kAngle, kFloat,  // x..camera dist
     kText,  kStick, kCount, kTimer, kCount, kText,  kText,  kF32,   kText,  kFlags,  // input..flags
     kClock, kText,  kText,  kText,  kText,  kText,  kFloat, kFloat, kFloat,          // tod..respawn z
+    kCount, kCount,                                                                    // void phases
 }};
 
 // A float: decimal (f32), whole number (s32) or its bits (x32). An angle: degrees, the game's
@@ -702,6 +705,27 @@ void WatchesFeature::watch_text(W w, StringSink& out) noexcept {
         float_text(v, type, out);
       break;
     }
+    case W::VoidPhase: {
+      const auto& env = game::active_env();
+      uptr a = 0;
+      WatchType t = WatchType::S32;
+      const auto v = env && entry_address(WatchEntry{.id = static_cast<i16>(W::VoidPhase)}, a, t)
+                         ? env.read_opt<i32>(a)
+                         : std::nullopt;
+      if (v)
+        count_text(*v, type, out);
+      else
+        out.cat("N/A");
+      break;
+    }
+    case W::VoidedPhase: {
+      const i32 v = voidmap_feature().voided_phase();
+      if (v >= 0)
+        count_text(v, type, out);
+      else
+        out.cat("-");
+      break;
+    }
     case W::JsHeight: {
       const auto& env = game::active_env();
       format_js_height(env ? read_js_height(game::link_actor(), *env.mem) : std::nullopt, out);
@@ -829,6 +853,7 @@ bool WatchesFeature::entry_has_address(const WatchEntry& e) noexcept {
     case W::YSpeed: case W::CameraAngle: case W::CameraPitch: case W::CameraDist: case W::Frame:
     case W::Map: case W::JsHeight: case W::Safety: case W::SafetyFlags: case W::TimeOfDay:
     case W::DoorClose: case W::Drown: case W::FadeOut: case W::Respawn: case W::DrownState:
+    case W::VoidPhase:
       return true;
     default:
       return false;
@@ -841,7 +866,7 @@ bool WatchesFeature::entry_can_lock(const WatchEntry& e) noexcept {
   switch (static_cast<W>(e.id)) {
     case W::X: case W::Y: case W::Z: case W::Facing: case W::YSpeed: case W::Frame:
     case W::JsHeight: case W::Safety: case W::SafetyFlags: case W::TimeOfDay: case W::DoorClose:
-    case W::Drown: case W::FadeOut: case W::Respawn: case W::DrownState:
+    case W::Drown: case W::FadeOut: case W::Respawn: case W::DrownState: case W::VoidPhase:
       return true;
     default:
       return false;
@@ -914,6 +939,14 @@ bool WatchesFeature::entry_address(const WatchEntry& e, uptr& addr, WatchType& t
       if (const auto a = js_height_address(link, *env.mem);
           a && !(*a & 3u) && env.mem->is_mapped(*a, 4, platform::MemPerm::Read))
         found = *a;
+      break;
+    case W::VoidPhase:  // [[link + 0x270] + kCompProbe] + kProbeCPhase, an s32
+      if (const auto probe = link ? env.follow(link, {game::off::kActorComponents, game::off::kCompProbe})
+                                  : std::nullopt;
+          probe && game::aligned_ptr(*probe) &&
+          env.mem->is_mapped(*probe + game::off::kProbeCPhase, 4, platform::MemPerm::Read))
+        found = *probe + game::off::kProbeCPhase;
+      type = WatchType::S32;
       break;
     case W::Safety:
     case W::SafetyFlags:  // the setting's name hash (u32), the flags (u16)
@@ -1047,9 +1080,14 @@ void WatchesFeature::apply_locks() noexcept {
       continue;
     uptr addr = 0;
     WatchType type = WatchType::F32;
+    u64 value = e.locked_value;
+    if (e.id == static_cast<i16>(W::VoidPhase)) {  // 0..9 only: the game casts from phase + 1
+      const i32 v = std::clamp(static_cast<i32>(static_cast<u32>(value)), 0, 9);
+      value = static_cast<u32>(v);
+    }
     if (entry_address(e, addr, type) &&
         env.mem->is_mapped(addr, e.locked_size, platform::MemPerm::ReadWrite))
-      (void)env.mem->write_bytes(addr, {reinterpret_cast<const u8*>(&e.locked_value), e.locked_size});
+      (void)env.mem->write_bytes(addr, {reinterpret_cast<const u8*>(&value), e.locked_size});
   }
 }
 

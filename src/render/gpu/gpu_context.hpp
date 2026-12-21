@@ -228,7 +228,7 @@ f32 draw_text_icon(u8 k, int cells, f32 left, f32 mid_y, i32 em, GpuColor col, b
 void emit_menu_panel_gpu(const TextPanel& panel, i32 tex_w, i32 tex_h) noexcept;
 // The control guide's lines on their band across the picture's foot, at alpha.
 void emit_guide_band_gpu(std::string_view text, i32 tex_w, i32 tex_h, f32 fp_px, f32 alpha) noexcept;
-i32 menu_rows_for(i32 area_h, f32 fp_px) noexcept;
+i32 menu_rows_for(i32 area_h, f32 fp_px, MenuPosition position) noexcept;
 // The gz equipment picker (link > equips), drawn as the game's item wheel.
 void emit_quick_pick_gpu(const QuickPickFrame& pick, i32 tex_w, i32 tex_h, f32 fp_px) noexcept;
 // The watches and the input display; returns the watches' top edge when they're in the bottom-right

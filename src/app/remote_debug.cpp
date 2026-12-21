@@ -1,6 +1,7 @@
 #include "app/remote_debug.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 
@@ -35,6 +36,7 @@ constexpr u32 kHoldGuard = 0x10;
 constexpr u32 kOwnerState = 0x70;
 constexpr u32 kActorPre = 0x3D8;
 constexpr u32 kPreInstance = 0x88;
+constexpr usize kPokeMax = 16;
 
 constinit std::array<uptr, kMaxNamed> g_named{};
 constinit std::array<u8, kCompBytes> g_comp{};
@@ -144,19 +146,10 @@ bool run_findref(std::string_view args, StringSink& out) noexcept {
 // "peek <hex address> [bytes]": memory as 8-byte words (up to 256 bytes).
 bool run_peek(std::string_view args, StringSink& out) noexcept {
   platform::IMemory* mem = memory();
-  const std::string_view word = next_token(args);
-  u64 addr = 0;
-  for (const char c : word.size() >= 2 && word[0] == '0' && (word[1] == 'x' || word[1] == 'X')
-                          ? sv_slice(word, 2)
-                          : word) {
-    const int d = c >= '0' && c <= '9'   ? c - '0'
-                  : c >= 'a' && c <= 'f' ? c - 'a' + 10
-                  : c >= 'A' && c <= 'F' ? c - 'A' + 10
-                                         : -1;
-    if (d < 0)
-      return reply_err(out, "peek: a hex address, then how many bytes (up to 256)");
-    addr = addr * 16 + static_cast<u64>(d);
-  }
+  const auto parsed = parse_u64(next_token(args), 16);
+  if (!parsed)
+    return reply_err(out, "peek: a hex address, then how many bytes (up to 256)");
+  u64 addr = *parsed;
   i32 size = 64;
   if (const std::string_view count = next_token(args); !count.empty()) {
     const auto n = parse_int(count);
@@ -182,6 +175,131 @@ bool run_peek(std::string_view args, StringSink& out) noexcept {
                    static_cast<unsigned long long>(q0));
   }
   return reply_printf(out, true, "peek %#llx %d", static_cast<unsigned long long>(addr), size);
+}
+
+// A poke value of `size` bytes: 0x hex (the bits as written) or decimal (a negative one as two's
+// complement); nullopt when it isn't a number or doesn't fit.
+constexpr std::optional<u64> parse_poke_int(std::string_view s, usize size) noexcept {
+  const u64 bits = size == 8 ? ~u64{0} : (u64{1} << (size * 8)) - 1;
+  if (s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    const auto v = parse_u64_core(s, 16);
+    return v && *v <= bits ? v : std::nullopt;
+  }
+  const bool negative = !s.empty() && s[0] == '-';
+  if (!s.empty() && (s[0] == '-' || s[0] == '+'))
+    s.remove_prefix(1);
+  const auto v = parse_u64_core(s, 10);
+  if (!v || (negative ? *v > bits / 2 + 1 : *v > bits))
+    return std::nullopt;
+  return (negative ? 0 - *v : *v) & bits;
+}
+
+// A poke float: the digits as one integer divided once by a power of ten, which rounds correctly
+// (both are exact doubles) for up to 15 digits. parse_decimal's digit-by-digit sum can be off in
+// the last place, which an f64 shows; longer numbers fall back to it.
+constexpr std::optional<f64> parse_poke_float(std::string_view s) noexcept {
+  constexpr std::array<f64, 16> kTens{1e0, 1e1, 1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                      1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+  const bool negative = !s.empty() && s[0] == '-';
+  u64 mantissa = 0;
+  usize digits = 0, decimals = 0;
+  bool point = false;
+  for (const char c : sv_slice(s, !s.empty() && (s[0] == '-' || s[0] == '+') ? 1 : 0)) {
+    if (c == '.' && !point) {
+      point = true;
+      continue;
+    }
+    if (c < '0' || c > '9')
+      return std::nullopt;
+    if (++digits > 15)
+      return parse_decimal(s);
+    decimals += point;
+    mantissa = mantissa * 10 + static_cast<u64>(c - '0');
+  }
+  if (!digits)
+    return std::nullopt;
+  const f64 d = static_cast<f64>(mantissa) / kTens[decimals];
+  return negative ? -d : d;
+}
+
+static_assert(parse_poke_int("0xff", 1) == 0xffu && !parse_poke_int("0x100", 1) &&
+              !parse_poke_int("0x", 4) && !parse_poke_int("-0x1", 4));
+static_assert(parse_poke_int("-128", 1) == 0x80u && !parse_poke_int("-129", 1) &&
+              parse_poke_int("255", 1) == 0xffu && !parse_poke_int("256", 1));
+static_assert(parse_poke_int("-1", 8) == ~u64{0} && !parse_poke_int("18446744073709551616", 8) &&
+              !parse_poke_int("", 4) && !parse_poke_int("-", 4) && !parse_poke_int("+-1", 4));
+static_assert(parse_poke_float("0.3") == 0.3 && parse_poke_float("-.25") == -0.25 &&
+              parse_poke_float("123456.789") == 123456.789 && parse_poke_float("1") == 1.0 &&
+              !parse_poke_float("") && !parse_poke_float("-") && !parse_poke_float(".") &&
+              !parse_poke_float("1.2.3") && !parse_poke_float("1e5"));
+
+// "poke <hex address> <u8|u16|u32|u64|f32|f64> <value>...": writes up to 16 values one after
+// another from that address, aligned to the type, where the memory is writable; nothing is written
+// if the line has an error. A row for each value says what was there and what is now. For setting
+// a value the game keeps, such as its random generator's state.
+bool run_poke(std::string_view args, StringSink& out) noexcept {
+  static constexpr std::string_view kUsage =
+      "poke: a hex address, a type (u8 u16 u32 u64 f32 f64), then 1 to 16 values";
+  platform::IMemory* mem = memory();
+  const auto addr = parse_u64(next_token(args), 16);
+  const std::string_view type = next_token(args);
+  const bool is_f32 = iequals(type, "f32"), is_f64 = iequals(type, "f64");
+  const usize size = iequals(type, "u8")                ? 1
+                     : iequals(type, "u16")             ? 2
+                     : iequals(type, "u32") || is_f32   ? 4
+                     : iequals(type, "u64") || is_f64   ? 8
+                                                        : 0;
+  if (!addr || !size)
+    return reply_err(out, kUsage);
+  std::array<u64, kPokeMax> values{};
+  usize n = 0;
+  for (std::string_view word = next_token(args); !word.empty(); word = next_token(args)) {
+    if (n == kPokeMax)
+      return reply_err(out, kUsage);
+    if (is_f32 || is_f64) {
+      const auto d = parse_poke_float(word);
+      if (!d)
+        return reply_err(out, "poke: ", word, " isn't a number");
+      values[n++] = is_f64 ? std::bit_cast<u64>(*d) : std::bit_cast<u32>(static_cast<f32>(*d));
+    } else {
+      const auto v = parse_poke_int(word, size);
+      if (!v)
+        return reply_err(out, "poke: ", word, " doesn't fit in ", type);
+      values[n++] = *v;
+    }
+  }
+  if (!n)
+    return reply_err(out, kUsage);
+  const auto shown = static_cast<unsigned long long>(*addr);
+  if (*addr % size)
+    return reply_printf(out, false, "poke: %#llx isn't aligned to %.*s", shown, pf_len(type),
+                        type.data());
+  if (!mem || !*addr || !mem->is_mapped(*addr, n * size, platform::MemPerm::ReadWrite))
+    return reply_printf(out, false, "poke: %#llx isn't writable", shown);
+  for (usize i = 0; i < n; ++i) {
+    const uptr at = static_cast<uptr>(*addr) + i * size;
+    std::array<u8, 8> was{}, now{};
+    std::array<u8, 8> value{};
+    store_le(value.data(), values[i]);
+    if (!mem->read_bytes(at, std::span(was).first(size)).has_value() ||
+        !mem->write_bytes(at, std::span<const u8>(value).first(size)).has_value() ||
+        !mem->read_bytes(at, std::span(now).first(size)).has_value())
+      return reply_printf(out, false, "poke: %#llx isn't writable",
+                          static_cast<unsigned long long>(at));
+    const u64 w = load_le<u64>(was.data()), v = load_le<u64>(now.data());
+    if (is_f64)
+      reply_printf(out, true, "| %#llx was %.17g now %.17g", static_cast<unsigned long long>(at),
+                   std::bit_cast<f64>(w), std::bit_cast<f64>(v));
+    else if (is_f32)
+      reply_printf(out, true, "| %#llx was %.9g now %.9g", static_cast<unsigned long long>(at),
+                   static_cast<f64>(std::bit_cast<f32>(static_cast<u32>(w))),
+                   static_cast<f64>(std::bit_cast<f32>(static_cast<u32>(v))));
+    else
+      reply_printf(out, true, "| %#llx was %#llx now %#llx", static_cast<unsigned long long>(at),
+                   static_cast<unsigned long long>(w), static_cast<unsigned long long>(v));
+  }
+  return reply_printf(out, true, "poke %#llx %.*s %d", shown, pf_len(type), type.data(),
+                      static_cast<int>(n));
 }
 
 // "nohit <owner hex> <0|1>": a body's ForceNoHit.
@@ -277,11 +395,12 @@ bool run_rtbinds(std::string_view /*args*/, StringSink& out) noexcept {
 }  // namespace
 
 std::span<const RemoteVerb> debug_verbs() noexcept {
-  static constexpr std::array<RemoteVerb, 8> kVerbs{{
+  static constexpr std::array<RemoteVerb, 9> kVerbs{{
     {"actor", run_actor},
     {"attention", run_attention},
     {"findref", run_findref},
     {"peek", run_peek},
+    {"poke", run_poke},
     {"nohit", run_nohit},
     {"guardbits", run_guardbits},
     {"hudtest", run_hudtest},

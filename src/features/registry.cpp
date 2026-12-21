@@ -12,6 +12,7 @@
 #include "features/debug/memview.hpp"
 #include "features/debug/physdump.hpp"
 #include "features/debug/placer.hpp"
+#include "features/debug/voidphase.hpp"
 #include "features/link/age.hpp"
 #include "features/link/cheats.hpp"
 #include "features/link/hsstore.hpp"
@@ -47,7 +48,7 @@ namespace gz::app {
 namespace {
 
 // Registration order defines the menu item & submenu sequence.
-constinit const std::array<Feature*, 39> kRegistry{
+constinit const std::array<Feature*, 40> kRegistry{
     &features::g_cheats,
     &features::g_inventory,
     &features::g_watches,
@@ -80,6 +81,7 @@ constinit const std::array<Feature*, 39> kRegistry{
     &features::g_markers,
     &features::g_divetest,
     &features::g_cuccotest,
+    &features::g_voidphase,
     &features::g_debuginfo,
     &features::g_memview,
     &features::g_flaglog,
@@ -98,7 +100,7 @@ using K = FrameStepKind;
 // settings, the log and the flag log's second pass after them. Of the last four only the memory
 // viewer has frame work (its arrow kept on its row).
 // Only the cucco test and the flag log have end-of-frame work.
-constinit const std::array<FrameStep, 44> kFrameOrder{{
+constinit const std::array<FrameStep, 45> kFrameOrder{{
     {K::Frame, &features::g_actors_menu},
     {K::Frame, &features::g_placer},
     {K::Frame, &features::g_voidmap},
@@ -121,6 +123,7 @@ constinit const std::array<FrameStep, 44> kFrameOrder{{
     {K::Frame, &features::g_divetest},
     {K::Frame, &features::g_cuccotest},
     {K::FrameEnd, &features::g_cuccotest},
+    {K::Frame, &features::g_voidphase},
     {K::Frame, &features::g_lock},
     {K::Frame, &features::g_warp},
     {K::Frame, &features::g_title},

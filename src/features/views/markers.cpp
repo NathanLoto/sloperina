@@ -636,6 +636,52 @@ void MarkersFeature::press(usize i) noexcept {
   }
 }
 
+std::optional<usize> MarkersFeature::active_hss_marker() const noexcept {
+  if (hss_marker_ < g_list.size() && !g_list[hss_marker_].hidden)
+    return hss_marker_;
+  for (usize i = 0; i < g_list.size(); ++i) {
+    if (!g_list[i].hidden)
+      return i;
+  }
+  return std::nullopt;
+}
+
+void MarkersFeature::format_hss_marker(StringSink& out) const noexcept {
+  const auto idx = active_hss_marker();
+  out.cat("< ", idx ? g_list[*idx].name.view() : std::string_view{"-"}, " >");
+}
+
+void MarkersFeature::step_hss_marker(int dir) noexcept {
+  const auto cur = active_hss_marker();
+  if (!cur)
+    return;
+  const usize n = g_list.size();
+  usize i = *cur;
+  do {
+    i = (i + (dir < 0 ? n - 1 : 1)) % n;
+  } while (g_list[i].hidden);
+  hss_marker_ = i;
+}
+
+void MarkersFeature::activate_hss_marker() noexcept {
+  const auto idx = active_hss_marker();
+  if (!idx) {
+    render::post_notice("no active markers");
+    return;
+  }
+  const Marker& m = g_list[*idx];
+  const auto res = hsstore_feature().set_storage_at(m.pos);
+  if (!res) {
+    const std::string_view err = game::hookshot_error_str(res.error());
+    platform::log_printf("markers: set hookshot storage at %s failed: %.*s", m.name.c_str(),
+                         static_cast<int>(err.size()), err.data());
+    render::post_noticef("hookshot storage failed: %.*s", static_cast<int>(err.size()), err.data());
+    return;
+  }
+  render::post_noticef("hookshot storage set: %s", m.name.c_str());
+  app::menu_system().set_open(false);
+}
+
 void MarkersFeature::rebuild_list_page() noexcept {
   built_version_ = version_;
   if (list_page_id_ == app::MenuBuilder::kNoPage)
@@ -680,8 +726,17 @@ void MarkersFeature::rebuild_list_page() noexcept {
     b.end_group()
         .action("read the markers file again", [this]() noexcept { (void)reload(); })
         .hint("L: sd:/sloperinaGZ/markers.txt, after editing it by hand (its lines: shown, x, y, "
-              "z, map, name)")
-        .back("return");
+              "z, map, name)");
+    if (hsstore_feature().set_storage_available()) {
+      b.dynamic_value(
+           "set hookshot storage",
+           [this](StringSink& out) noexcept { format_hss_marker(out); }, true,
+           [this]() noexcept { activate_hss_marker(); },
+           [this](int dir) noexcept { step_hss_marker(dir); })
+          .activate_on_press()
+          .hint("L: store the hookshot at this marker's coordinates; d-left/right: pick marker (1.0.0)");
+    }
+    b.back("return");
   });
 }
 

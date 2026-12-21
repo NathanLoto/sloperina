@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -92,6 +93,10 @@ class MarkersFeature final : public app::Feature {
   void press(usize i) noexcept;
   void open_edit(usize i) noexcept;
   void move_axis(usize axis, int steps) noexcept;
+  std::optional<usize> active_hss_marker() const noexcept;
+  void format_hss_marker(StringSink& out) const noexcept;
+  void step_hss_marker(int dir) noexcept;
+  void activate_hss_marker() noexcept;
   void rebuild_list_page() noexcept;
   void build_edit_page() noexcept;
 
@@ -102,6 +107,7 @@ class MarkersFeature final : public app::Feature {
   usize last_cursor_ = 0;  // the list page's cursor when sync_part last looked
   i32 armed_ = -1;
   usize editing_ = 0;
+  usize hss_marker_ = 0;
   i32 step_ = 2;
   u32 version_ = 0;
   u32 saved_version_ = 0;

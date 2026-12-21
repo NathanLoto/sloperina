@@ -23,6 +23,7 @@ void TextPanel::clear() noexcept {
   visible = is_menu = edit_alone = has_any_hint = false;
   title_rows = hint_rows = 0;
   x = y = 24;
+  menu_position = MenuPosition::TopLeft;
   menu_opacity = 60;
   bind_select = bind_return = bind_menu = 0xFFFFFFFFu;
   cols = rows = 0;

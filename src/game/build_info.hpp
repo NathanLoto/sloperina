@@ -118,6 +118,15 @@ struct BuildOffsets {
   ReqOff bone_find;
   ReqOff vt_safety_mgr;
   OptOff hs_hit_vt;
+  OptOff hs_actor_link_bind;
+  OptOff hs_vt_hitcheck;
+  OptOff hs_vt_bullet;
+  OptOff hs_bullet_enable;
+  OptOff hs_bullet_disable;
+  OptOff hs_bullet_set_pos;
+  OptOff hs_bullet_set_rot;
+  OptOff hs_bullet_set_vel;
+  OptOff hs_bullet_set_ang_vel;
   ReqOff abyss_check;
   ReqOff trail_site;
   ReqOff trail_slot;

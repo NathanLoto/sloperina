@@ -11,6 +11,7 @@
 #include "core/math.hpp"
 #include "core/string.hpp"
 #include "core/types.hpp"
+#include "game/hookshot.hpp"
 #include "game/link.hpp"
 #include "game/world.hpp"
 #include "platform/fs.hpp"
@@ -23,13 +24,6 @@ struct GameEnv;
 namespace gz::features {
 
 // Guest-memory helpers shared by the memfile capture/restore code.
-// The 8-aligned pointer stored at `addr`, or 0 if unreadable/misaligned (a null result makes the
-// next dereference fail on its own).
-inline uptr aptr(platform::IMemory& mem, uptr addr) noexcept {
-  const auto p = mem.read_ptr(addr);
-  return (p && (*p & 7u) == 0) ? *p : 0;
-}
-
 // Raw byte copy of a trivially-copyable value (e.g. a std::array) from/to guest memory.
 template <typename T>
 bool read_pod(platform::IMemory& mem, uptr addr, T& out) noexcept {
@@ -99,6 +93,7 @@ inline constexpr u32 kActorBb = szm_tag('A', 'B', 'B', 'D');
 inline constexpr u32 kCucco = szm_tag('C', 'U', 'C', 'O');
 inline constexpr u32 kHeld = szm_tag('H', 'E', 'L', 'D');
 inline constexpr u32 kExtra = szm_tag('X', 'T', 'R', 'A');
+inline constexpr u32 kHookshot = szm_tag('H', 'O', 'O', 'K');
 
 inline constexpr u32 kScalarRecordSize = 18u;
 inline constexpr u32 kStringRecordSize = 4u + static_cast<u32>(kGdStrLen);
@@ -214,7 +209,7 @@ struct MemfileHeld {
   MemfileBuf actor_bb{};
   MemfileBuf ai_bb{};
   // Zeroed rather than MemfileCucco's game defaults so MemfileStore stays all-zero (.bss); it's
-  // only read for a held cucco, which read_cucco_state() fills from MemfileCucco{}.
+  // only read for a held cucco, which capture_cucco_state() fills from MemfileCucco{}.
   MemfileCucco cucco{.active_node = 0, .air_val = 0.0f, .model_alpha = 0.0f};
 
   void clear() noexcept {
@@ -295,6 +290,9 @@ struct MemfileSlot {
   std::array<std::array<u8, kActionBytes>, kCameraActionsMax> action{};
   std::array<f32, 6> view{};
 
+  // One per game::kHookshotWeapons entry; version 0: not saved.
+  std::array<game::HookshotRecordSnapshot, game::kHookshotWeapons.size()> hookshot{};
+
   void clear() noexcept {
     save_buf.reset();
     s_scalars.reset();
@@ -335,6 +333,7 @@ struct MemfileSlot {
     have_camera = have_component = false;
     camera_actions = 0;
     view.fill(0.0f);
+    hookshot = {};
   }
 };
 
@@ -421,6 +420,16 @@ bool memfile_link_at(const MemfileSlot& st, i32 frames) noexcept;
 bool memfile_move_link(const MemfileSlot& st) noexcept;
 void memfile_restore_link_extra(const MemfileSlot& st) noexcept;
 
+// Hookshot storage (implemented in memfile_hookshot.cpp; 1.0.0).
+// Each hookshot weapon's record into `slot.hookshot`, except a weapon whose shot is out.
+void capture_hookshots(MemfileSlot& slot) noexcept;
+// Starts the hookshot phase; true when a saved record is to be put back (storage was held when it
+// was saved, or is held now).
+bool begin_hookshot_restore(const MemfileSlot& slot) noexcept;
+// One frame of the hookshot phase (`phase_frames` counts from 1); true when it is over. `in_place`
+// lets references to spawned actors resolve by runtime ID.
+bool step_hookshot_restore(const MemfileSlot& slot, usize slot_idx, i32 phase_frames, bool in_place) noexcept;
+
 // The player camera (implemented in memfile_camera.cpp).
 // Saves the camera state, its component, its AI action nodes and the drawn view into `st`.
 void memfile_camera_take(MemfileSlot& st) noexcept;
@@ -461,7 +470,6 @@ class MemfileFeature final : public app::Feature {
   std::span<const app::FeatureVerb> remote_verbs() const noexcept override;
   bool remote_memfile(std::string_view args, StringSink& out) noexcept;
 
-  usize active_slot() const noexcept { return active_slot_; }
   void set_active_slot(usize idx) noexcept { active_slot_ = idx % kMemfileSlots; }
   bool busy() const noexcept { return phase_ != Phase::Idle && !(phase_ == Phase::Camera && camera_guard_); }
   bool loading() const noexcept {
@@ -499,7 +507,6 @@ class MemfileFeature final : public app::Feature {
   MemfileSlot& slot_mut(usize idx) noexcept { return store().slots[idx % kMemfileSlots]; }
   MemfilePool& pool() noexcept;
 
-  bool fast_reload() const noexcept { return fast_reload_; }
   void set_fast_reload(bool v) noexcept { fast_reload_ = v; }
 
  private:
@@ -519,6 +526,7 @@ class MemfileFeature final : public app::Feature {
     Actors,
     Held,
     Camera,
+    Hookshot,
   };
 
   void handle_binds() noexcept;
@@ -537,6 +545,7 @@ class MemfileFeature final : public app::Feature {
   void step_post_move(const MemfileSlot& st) noexcept;
   void finish_load() noexcept;
   void begin_camera_or_finish(const MemfileSlot& st) noexcept;
+  void begin_hookshot_or_camera(const MemfileSlot& st) noexcept;
   void begin_held_or_camera(const MemfileSlot& st) noexcept;
   void begin_actors_or_camera(const MemfileSlot& st) noexcept;
   void begin_move_or_camera(const MemfileSlot& st) noexcept;

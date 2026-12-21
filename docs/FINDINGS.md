@@ -1693,7 +1693,35 @@ and **safety flags** watches read it (`game/safety_mgr.cpp`).
   current, the bomb put in front of Link). The level byte `+0x2D1` alone (2 = medium) isn't enough: the reaction
   also reads the hit's contact records (lists at `+0x210` and `+0x1338`).
 - **The hook** is an actor named `Shootable_Hook` in the actor tree (9.5): state at `+0x2C` (4 or 5 out, 6 put
-  away), position at `+0x31C`.
+  away), position at `+0x31C`, rotation 3x3 at `+0x328`. Both the longshot (`0xAD28A0F2`) and hookshot (`0x9472DF51`)
+  buckets keep their own live `Shootable_Hook` actor simultaneously (weak `ActorLink` at `rec+0x20`; attachment
+  `ActorLink` at `rec+0x38`; bone name `const char*` at `rec+0x50`).
+- **Hookshot internals (1.0.0; disassembled and verified live in Lichii):**
+  - **`ShootableComponent` (`c = [[hook+0x270]+0x3D0]`):** owns `c+0x18 == hook`, type `7` at `c+0xD8`, flags at
+    `c+0x20`, current state index (`0..5`) at `c+0x24`, current state pointer at `c+0x30`, six state objects at
+    `c+0x38[0..5]` (sizes `{0x68, 0x58, 0x110, 0x78, 0x90, 0x68}`: `state[0]` Idle, `state[2]` Flight `vtable
+    main+0x4B0A108` with cached hit `ActorLink` at `+0xF8`, `state[3]` Hooked/Pulling `vtable main+0x4B0A200`), and a
+    mirrored `0xF8`-byte cached record at `c+0x168`.
+  - **`HitCheck` query (`table = [[hook+0x270]+0x338]`):** rows at `[table+0x20]`, count at `[table+0x2C]`, stride
+    `0x10`, key `0x72CE0D7B`, vtable `main+0x4B06970`. `+0x4C` origin `Vec3`, `+0x58` direction `Vec3`, `+0x94` u16
+    status (0 when idle), `+0xA8..0xD9` last result (`+0xD0` u32 body ID, `0xFFFFFFFF` when empty).
+  - **Separate native `Bullet` collision controller (`root = [[[hook+0x270]+0x50]+0x20]`):** table at `[root+0xE0]`
+    (count at `+0x08`, rows at `+0x10`, stride `0x18`), key `0x59F6B911` at `row+0x08`, controller pointer at
+    `row+0x00` (vtable `main+0x4BD2270`), main physics body at `root+0x190`. In the controller: `+0x48` bit 0 =
+    enabled, `+0x4C..0xDB` = 36 floats (current pos/rot3x3/vel/ang_vel at `+0x4C`, previous at `+0x94`), `+0xF0` =
+    live contact set, `+0xF8` = mode (`2`). Native 1.0.0 entry points: enable `main+0x386BA20`, disable
+    `main+0x386BA70`, set pos `main+0x386BB80`, set rot `main+0x386BC60`, set vel `main+0x386BBC0`, set ang vel
+    `main+0x386BCD0`, update `main+0x386C380`; `ActorLink` bind `main+0x2ACC80` (`bool(link, actor, flags)`).
+  - **Live stored state (idle → genuine HSS):** `ShootableComponent` stays in `state[0]` (`c+0x20 = 3`, `c+0x24 = 0`,
+    `c+0x28 = 1`, `c+0x260 = 0x0E`, `c+0x262 = 1`; `state[0]+0x08 = 1.0f`, `state[0]+0x60 = 0`; `state[1]+0x10 = 1.0f`);
+    `rec` holds `+0x10 = 2`, `+0xBC = 2`, `+0xCC/+0xD0/+0xD4 = 1`, `+0xD8 = 0`, `+0xD9 = 0x6A` (bit 5 `0x20` required
+    by `main+0x2FECD14`; `cached_record+0xD9 = 0x2A`), `+0xDA = 1`, `+0xDE = 0`, `+0xDF = 0`, `+0xE0 = 0`, `+0xF4 = 7`.
+    The `Bullet` controller stays enabled (`+0x48 & 1 == 1`) at the stored position with zero velocity while the main
+    body is suppressed (`cct_force_no_hit`, bit 11 at `body+0x70`). Every physics step `BulletController::update`
+    performs a static overlap test at that position and populates `[bullet+0xF0]`. On the next shot, if `Bullet`
+    overlaps a hookshotable collider (producing live contacts), the hook jumps `0 → 3` and pulls Link to that
+    position; if `Bullet` has 0 contacts (e.g. sitting slightly in front of a thin surface), the shot falls through
+    to `0 → 2` (normal flight / fake storage).
 - **What a stored shot does depends on the wall it meets:**
   - **Pull** (state 0 → 3): the hook glides out to the aimed spot and Link is pulled there.
   - **Dink:** the game runs it as a normal shot (0 → 2) and the hook bounces off within a frame or two (the mod
@@ -3049,3 +3077,36 @@ The timing below is from the unmodified game only; the contact and collision res
   game's own ducking system and resumes seamlessly on unmute. (Note: `Sound::setIgnoreDucking` `main+0x36CEA70` sets
   `[sound+1] |= 1`, which skips both `+0x15C` and `+0x80` for that sound.) `features/link/cheats.cpp` (`Cheat::MuteBgm`) mutes `Bgm`,
   `BgmInsideWorldFolder`, and `DemoBgmDefault` with a 0.05 s fade while leaving fanfares and all SFX audible.
+
+### 9.53 Twinrova's fight: two actors, then one, switched by the stage's Logic (1.0.0 game files; strings only, not checked in game)
+- **Where it lives:** `TwinrovaStage` (`romfs/Banc/DreamWorld/TwinrovaStage_*.bcett.byml.zs`) places no boss actor. Its
+  Logic root `romfs/Logic/TwinrovaStage_8656.logic.root.ainb` runs the prefab module
+  `Enemy_DungeonBoss_Twinrova_Prefab_6165.logic.module.ainb`, which holds the actor instances
+  `Enemy_KotakeKoumeBattleManager_27be`, `Enemy_DungeonBoss_Koume_a27a`, `Enemy_DungeonBoss_Kotake_db41` and
+  `Enemy_DungeonBoss_Twinrova_ed76`, and creates or deletes them by layer: `Cerate_Boss_00` / `Delete_Boss_00` (the
+  sisters), `Cerate_Boss_01` / `Delete_Boss_01` (Twinrova), `Create_WarpPrefab` (the blue warp afterwards).
+- **GameData it reads and writes** (all unsaved, `s = -1`, so memfiles carry them as session fields):
+  `DreamWorld_BossAppear` (r `0x09`), `Enemy_DungeonBoss_TwinrovaChange` (r `0x01`), `SpiritTemple_Boss_IsCombine` and
+  `SpiritTemple_Boss_IsSplit` (r `0x09`), `SpiritTemple_Boss_CombineRetryCount` and `SpiritTemple_Boss_SplitRetryCount`
+  (Int, r `0xA0`). The root reads them with `HoldGameDataGetBoolSimple`; the prefab writes them with
+  `TriggerGameDataSetBoolTrue/False`. `IsBossBattle` (r `0x08`) is also unsaved.
+- **Phase 1:** `Enemy_DungeonBoss_Kotake` and `Enemy_DungeonBoss_Koume` (separate actors) with
+  `Enemy_KotakeKoumeBattleManager`, whose AI root is the native node `ExecuteKotakeKoumeBattleManagerAI`. The manager's
+  blackboard (`BlackboardParamTable/Enemy_KotakeKoumeBattleManager`): S32 `SyncLife` (init 12, the shared life),
+  F32 `MinDirRotAngle`, `MinRange`, `MaxRange`, Vec3 `RoomCenterPos`, `BattleTargetPos`, Bool `IsDebugDraw`. Its param
+  `game__enemy__KotakeKoumeBattleManagerParam/Default`: `IntervalFrame` 480, `MinRange` 8, `MaxRange` 19,
+  `ChangeAttackStateAngleDiff` 40, `IsKotakeFirstRotateLeft` true. It sets the Logic bools `IsEnableFireField` /
+  `IsEnableIceField` (the prefab swaps the env palette `SpiritTemple_BossFire` / `SpiritTemple_BossIce` on them).
+- **Phase 2:** the merged actor `Enemy_DungeonBoss_Twinrova` (its own pack). Its fight runs three action sequences,
+  `Enemy_DungeonBoss_Twinrova_LandBattle`, `_LandBattle_Middle` and `_LandBattle_Climax`; the utility root and the
+  Middle/Climax sequences pick by `QueryActorLife` (`RemainingPercent`) through `SelectorMathLessOrEqualF32`, so the
+  sub-phase follows its life. Blackboard keys seen: `Twinrova_RoomCenterPos`, `Twinrova_AttackAnchorPos`,
+  `Twinrova_FieldHeight`, `Twinrova_PrevElement`, `Twinrova_CurrentTargetPosIndex`, `Twinrova_PreTargetPosIndex`,
+  `Twinrova_SameElementBulletContinuityNum`, `Twinrova_AttackChainedNum`, `Twinrova_IsTargetUnderField`,
+  `Twinrova_IsEnabledMoveRushAttack`, `IsStartBattle`.
+- **Boss AI graphs live inside the actor packs** (`romfs/Pack/Actor/Enemy_DungeonBoss_*.pack.zs`, `AI/*.ainb`), not in
+  `romfs/AI/`; only Volvagia has a loose module there. The other bosses' Logic prefabs are in `romfs/Logic/`
+  (`Enemy_DungeonBoss_<Name>_Prefab_*.logic.module.ainb`; Ganon also has `Enemy_DungeonBoss_Ganon_SecondHalfBattle`).
+- **Not known yet:** whether the root creates `Boss_01` directly on boot when `Enemy_DungeonBoss_TwinrovaChange` /
+  `SpiritTemple_Boss_IsCombine` are already set (the retry counters suggest a retry path), and what ResetGimmick does
+  to the boss layers.

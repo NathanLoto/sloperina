@@ -394,8 +394,7 @@ class MenuSystem {
   void change(int delta, bool big) noexcept;
   void activate() noexcept;
 
-  // The panel's rows that fit under the HUD's D-pad: what the render thread found at its scale,
-  // else the grid's whole height.
+  // The panel's rows that fit at the render thread's scale, else the grid's whole height.
   usize effective_visible_rows() const noexcept;
 
   FixedVec<MenuPage, kMaxMenuPages> pages_{};

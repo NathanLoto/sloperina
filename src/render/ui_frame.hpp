@@ -68,6 +68,12 @@ struct RowMeta {
   std::array<char, 24> widest{};  // the widest the value can be (a number's maximum, the longest choice)
 };
 
+enum class MenuPosition : u8 { 
+  TopLeft, TopRight, BottomLeft, BottomRight, Centered, 
+  UnderDPad, UnderItem, 
+  COUNT, NOT_CENTERED = UnderDPad,
+};
+
 struct TextPanel {
   bool visible = false;
   bool is_menu = false;
@@ -79,6 +85,7 @@ struct TextPanel {
   i32 y = 0;
   i32 scale_units = 0;       // kScaleOne (16) units: 0=auto, 32=2x, 40=2.5x, 48=3x
   i32 menu_opacity = 0;      // 0..100 (default 60 set in clear())
+  MenuPosition menu_position = MenuPosition::TopLeft;
   usize cols = 0;
   usize rows = 0;
   i32 scroll_first = 0;

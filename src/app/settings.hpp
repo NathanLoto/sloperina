@@ -9,6 +9,7 @@
 #include "core/string.hpp"
 #include "core/types.hpp"
 #include "platform/fs.hpp"
+#include "render/ui_frame.hpp"
 
 namespace gz::app {
 
@@ -65,6 +66,7 @@ i64 settings_int(std::string_view text) noexcept;
 
 struct CoreSettings {
   i32 menu_scale = 0;  // 0 = auto, 32 = small (2x), 40 = medium (2.5x), 48 = large (3x)
+  render::MenuPosition menu_position = render::MenuPosition::TopLeft;
   i32 menu_opacity = 100;  // 0..100, in tens
   i32 lang_index = 0;      // into kLangCodes
   i32 settings_version = 2;  // what the file read was written for (0: before versions)

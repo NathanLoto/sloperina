@@ -408,7 +408,7 @@ Under the list:
 
 - **📁 (known watches)**: the built-in watches: x, y, z, facing, move angle, speed, y speed, camera angle /
   pitch / distance, input, stick, lag, timer, frame, map, air wall, jump height, safety, safety flags, time of
-  day, door closes, drown timer, fade timer, respawn in, drown state, respawn x / y / z. Each can be in the list once. **door closes** is for the
+  day, door closes, drown timer, fade timer, respawn in, drown state, respawn x / y / z, void phase, voided phase. Each can be in the list once. **door closes** is for the
   door chosen in the actor browser (its **close timer watch**), and **drown state**, **drown timer**, **fade timer**
   **respawn in** and **respawn x** / **y** / **z** for the animal chosen there (its **drown timer watches**): added from here, they show
   **-** until one is. They're not kept for the next start, since that door or animal will be gone by then.
@@ -417,6 +417,11 @@ Under the list:
   **safety** and **safety flags** show the game's safety section, below.
   **time of day** is the game's clock: **24h** as a gossip stone tells it (`21:05`, the default), **12h**
   (`9:05 PM`) or **sec**, the seconds into the day (0 to 86399). **N/A** while there's no clock (not in play).
+  **void phase** is the void check's 10-frame counter (0 to 9), which picks the rays its far ground probe casts
+  that frame; **N/A** while there's no Link. It can be locked (0 to 9), which pins the probe to one set of rays: the
+  one after the locked phase (phase + 1, 0 after 9), as the game counts on before it casts. **voided phase** is the
+  void phase of the frame Link last voided for being too far from the ground (the fence, not a deadly cell), **-**
+  until he has.
 - **+ (custom watch)**: a watch of any memory address. Type the address (D-pad left / right: digit, up / down:
   change it), **L** to add. It starts from your last memory watch, as in gz. One watch per address. Changed your
   mind? **B**, or D-pad left past the first digit to the **x** that takes the folder's place and **L**: no watch is
@@ -561,8 +566,6 @@ In-memory snapshots stored until the game is closed, capturing full GameData (vi
 
 Under **return**: each of the 5 slots (showing `empty` or `<map> (child/adult)`), plus the current save/load status while busy.
 
-Memfiles also bring back Nayru's Love (on with its time left, or off), Farore's Wind's warp point and sparkle, and the 8-unit void fence anchor (older `.szm` files without a saved fence trigger a fresh scan around Link's restored position instead of keeping a stale fence).
-
 Memfiles are only written to or read from the SD card when you export or import one. A `.szm` file can be shared: it records the game version it was made on (1.0.0 or 1.1.1) and the sloperina version that wrote it, and is refused on another game version, by an older sloperina that can't read its format, or if it's damaged. Newer sloperina versions read memfiles made by older ones; a part an older file doesn't have (or a newer file has that this version doesn't know) is left as the map sets it. Memfiles exported by the early test builds of this feature (format 1) can't be imported. A memfile holds a whole save's GameData, so loading someone else's replaces your current game's progress in memory, just as loading your own does: the game's save files are only changed if the game saves afterwards.
 
 Saving is refused during a cutscene, a game over, or while the game is paused (pause screen, map, item wheel); loading is refused during a cutscene or while paused. Loading during a game over is allowed (it reloads the map).
@@ -668,6 +671,17 @@ drowning, it tries again, up to 3 times. It then stops, with the result in `log.
 test starts where he stands, so put him at the edge facing the water yourself.
 It moves nothing else. Its A presses go through the remote's input, so don't run a remote script's `input` at the same
 time.
+
+**tests > void probe > void probe phase** (**off** unless set; **0** to **9**, or **cycle**) chooses the phase of
+Link's void probe for a trick that moves him far in one frame: a pull, a clip through a wall, a warp. After such a move
+nothing may be under him, so the game falls back on the nearest ground its probe has found, and voids him if that's 8 m
+or more away. That probe fires 6 or 7 of its 64 rays a frame, which ones by a phase counting 0 to 9 (FINDINGS 9.8), so
+whether the rays on the frames after the move find ground decides it. With a phase chosen, it's set every frame until
+Link moves over 4 m in one frame; that move's phase goes to `log.txt` and on screen ("void probe phase 3: Link moved
+12.4 m in a frame"), and the phase is then left to count on. Once he has stood on the ground for half a second it's set
+again. **cycle** takes 0 to 9 in turn, the next after each such move. A position, memfile or scene load moves him that
+far too, and counts the same. The game only counts the phase while its probe has ground remembered; without any it
+starts again from 0.
 
 #### 2.8.1 Heap
 
@@ -916,6 +930,7 @@ order on the game's thread. What each line did is added to `sloperinaGZ/remote/o
 | `event <name> [here \| actor <name> \| at <x> <y> <z> [facing]]` | Starts a game event by its name (a row of the game's `RSDB/EventSetting` table, e.g. `Item_Bottle_TutorialEvent_Animal_Insect_GetEvent`), as the game's own event request does. The starter, whose place an event like that one puts its actors at, is Link (`here`), the nearest actor of that name, or a spot; without one it's the world's origin. |
 | `echo <text>` | Puts the text in `out.txt` (a marker). |
 | `peek <hex address> [bytes]` | Memory at that address (rounded down to 8), as 8-byte words, 64 bytes or up to 256: for finding where the game keeps something. |
+| `poke <hex address> <type> <value>...` | Writes values one after another from that address, each a `u8`, `u16`, `u32` or `u64` (decimal, negative or `0x` hex) or an `f32` or `f64` (a decimal number), up to 16. The address has to be aligned to the type and the memory writable; a line with an error writes nothing. A line for each value says what was there and what is now. For setting something the game keeps to a known value, such as its random generator's state, so tests start alike. Nothing checks what the memory is: a wrong address can crash the game. |
 | `actor <name>` | Each actor of that name: its address, its layout instance id and how many paths it walks (the **path** option). |
 | `drown <name \| 0xactor> [show]` | Puts the drown timer watches on the first animal of that name, or the actor at that address (as **drown timer watches** does, without adding them to the list), and says what it is (**cucco**, **dog**, **horse** or **doesn't drown**), what its drown state, drown timer, fade timer and respawn in watches read now and where it comes back. **show** flips its **respawn point** too. |
 | `aidump <name>` | To the log (`sloperinaGZ/log.txt`), for each actor of that name: its drowning module's controller, unit and counters (their node indices and frames left), its home, its WarpPos and where it comes back. |

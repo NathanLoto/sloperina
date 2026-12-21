@@ -223,6 +223,8 @@ struct State {
   u32 frames = 0, built_frame = 0;
   bool built_ground = false, built_deadly = false;
   u32 void_flags_were = 0;
+  u32 phase_flags_were = 0;  // the far-from-ground flag last frame, for voided_phase
+  i32 voided_phase1 = 0;  // that phase + 1; 0 before any (so g stays zero-initialised, in .bss)
 
   std::array<Vec3, kProbeRays> probe_rays{};
   bool probe_rays_ready = false;
@@ -1230,8 +1232,27 @@ void VoidMapFeature::on_overlay(render::Overlay3D& ov) noexcept {
   }
 }
 
+// The void phase when Link voids far from the ground, whether the map is shown or not.
+void track_voided_phase(const game::GameEnv& env) noexcept {
+  const uptr actor = game::link_actor();
+  const uptr parts = actor ? env.read_ptr(actor + game::off::kActorComponents) : 0;
+  const uptr player = game::aligned_ptr(parts) ? env.read_ptr(parts + game::off::kCompPlayer) : 0;
+  const uptr probe = game::aligned_ptr(parts) ? env.read_ptr(parts + game::off::kCompProbe) : 0;
+  const auto flags = game::aligned_ptr(player) ? env.read_opt<u32>(player + kPlayerGroundFlags) : std::nullopt;
+  const auto phase =
+      game::aligned_ptr(probe) ? env.read_opt<i32>(probe + game::off::kProbeCPhase) : std::nullopt;
+  if (!flags || !phase)
+    return;  // (the flag kept: a frame without the probe doesn't make a void still on a new one)
+  const u32 now = *flags & kFlagFarFromGround;
+  if (now & ~g.phase_flags_were)
+    g.voided_phase1 = (*phase % 10 + 10) % 10 + 1;
+  g.phase_flags_were = now;
+}
+
 void VoidMapFeature::on_frame(bool) noexcept {
   const auto env = game::active_env();
+  if (env.valid())
+    track_voided_phase(env);
   const auto s = shown && env.valid() && map_manager(env) ? link_state() : std::nullopt;
   if (!s) {
     g.void_flags_were = 0;
@@ -1241,8 +1262,10 @@ void VoidMapFeature::on_frame(bool) noexcept {
   const u32 set = now & ~g.void_flags_were;
   g.void_flags_were = now;
   if (set & kFlagFarFromGround)
-    platform::log_printf("void out: far from ground, link %.2f %.2f %.2f, point %.2f %.2f %.2f, %.2f",
-                         s->pos.x, s->pos.y, s->pos.z, s->point.x, s->point.y, s->point.z, s->level);
+    platform::log_printf("void out: far from ground, link %.2f %.2f %.2f, point %.2f %.2f %.2f, %.2f, "
+                         "ray phase %d",
+                         s->pos.x, s->pos.y, s->pos.z, s->point.x, s->point.y, s->point.z, s->level,
+                         static_cast<int>(g.voided_phase1 - 1));
   if ((set & kFlagDeadlyCell) && s->outside)
     platform::log_printf("void out: outside the map's box, link %.2f %.2f %.2f", s->pos.x, s->pos.y,
                          s->pos.z);
@@ -1250,6 +1273,8 @@ void VoidMapFeature::on_frame(bool) noexcept {
     platform::log_printf("void out: deadly cell, link %.2f %.2f %.2f, cell at %.2f %.2f %.2f", s->pos.x,
                          s->pos.y, s->pos.z, s->landed.x, s->landed.y, s->landed.z);
 }
+
+i32 VoidMapFeature::voided_phase() const noexcept { return g.voided_phase1 - 1; }
 
 void VoidMapFeature::status_text(StringSink& out) const noexcept {
   const auto env = game::active_env();

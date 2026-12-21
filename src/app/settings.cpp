@@ -36,7 +36,7 @@ constexpr auto kFileOrder = std::to_array<std::string_view>({
     "watch_x", "watch_y", "opacity", "arrival_cutscenes", "levitate", "levitate_speed",
     "levitate_move_speed", "levitate_through_walls", "airwalls_shown", "airwalls_push",
     "airwalls_block", "airwalls_all", "savepos_shown", "savepos_load", "enemy_health", "language",
-    "frame_advance", "frame_advance_in_pause", "pause_display", "menu_size", "input_display",
+    "frame_advance", "frame_advance_in_pause", "pause_display", "menu_size", "menu_position", "input_display",
     "input_display_background", "input_display_parts", "input_display_style", "input_display_size",
     "input_display_position", "input_display_x", "input_display_y", "menu_style",
     "hide_in_game_menus", "hide_over_item_wheel", "save_backups", "save_backup_location",
@@ -197,6 +197,7 @@ void visit_core(SettingsVisitor& v, LoadExtras& extras) noexcept {
     v.visit("menu_size", size, 0, static_cast<i32>(kMenuScales.size()) - 1);
     if (size >= 0)
       cs.menu_scale = kMenuScales[static_cast<usize>(size)];
+    v.visit("menu_position", cs.menu_position, 0, static_cast<usize>(gz::render::MenuPosition::COUNT));
     i32 opacity = -1;
     v.visit("opacity", opacity, 0, 100);
     if (opacity >= 0)
@@ -208,6 +209,7 @@ void visit_core(SettingsVisitor& v, LoadExtras& extras) noexcept {
     v.write("language", kLangCodes[known ? static_cast<usize>(cs.lang_index) : 0]);
     i32 size = menu_size_of(cs.menu_scale);
     v.visit("menu_size", size);
+    v.visit("menu_position", cs.menu_position, 0, static_cast<usize>(gz::render::MenuPosition::COUNT));
     v.visit("opacity", cs.menu_opacity);
     v.write("menu_style", "0");  // the game's style, the only one
   }

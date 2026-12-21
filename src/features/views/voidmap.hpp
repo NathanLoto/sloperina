@@ -25,6 +25,9 @@ class VoidMapFeature final : public app::Feature {
 
   // "on the map", "off the map  6.8 of 8.0", "VOID  deadly cell"...
   void status_text(StringSink& out) const noexcept;
+  // Probe C's ray phase (0..9) the frame Link last voided far from the ground, shown or not; -1
+  // before any.
+  i32 voided_phase() const noexcept;
 
   bool shown = false;
   bool show_ground = false;  // edges of the mapped ground

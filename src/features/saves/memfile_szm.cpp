@@ -1,7 +1,9 @@
 #include "features/saves/memfile.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
+#include <type_traits>
 
 #include "core/binary.hpp"
 
@@ -383,6 +385,41 @@ void decode_extra(SzmReader& in, MemfileSlot& st) noexcept {
   }
 }
 
+using HookSnap = game::HookshotRecordSnapshot;
+static_assert(std::is_standard_layout_v<HookSnap>);
+
+constexpr std::array<usize, 4> kHookBoolOffsets = {
+    offsetof(HookSnap, tracked_storage),
+    offsetof(HookSnap, have_hook),
+    offsetof(HookSnap, bullet) + offsetof(game::HookshotBulletSnapshot, enabled),
+    offsetof(HookSnap, bullet) + offsetof(game::HookshotBulletSnapshot, body_suppressed),
+};
+
+// The HOOK section: the snapshot version, its size and count, then each saved snapshot's bytes. A
+// snapshot whose version, weapon or bools don't check out is skipped.
+void decode_hookshot(SzmReader& in, MemfileSlot& st) noexcept {
+  u32 version = 0;
+  u32 size = 0;
+  u8 count = 0;
+  if (!in.read(version, size, count) || version != game::kHookshotSnapshotVersion || size != sizeof(HookSnap))
+    return;
+  for (u8 i = 0; i < count; ++i) {
+    const auto raw = in.r.read_bytes(sizeof(HookSnap));
+    if (!raw)
+      return;
+    const u8* p = raw->data();
+    if (load_le<u32>(p + offsetof(HookSnap, version)) != game::kHookshotSnapshotVersion ||
+        !std::ranges::all_of(kHookBoolOffsets, [p](usize off) noexcept { return p[off] <= 1u; })) {
+      continue;
+    }
+    const u32 key = load_le<u32>(p + offsetof(HookSnap, key));
+    for (usize w = 0; w < game::kHookshotWeapons.size(); ++w) {
+      if (game::kHookshotWeapons[w].key == key && st.hookshot[w].version == 0)
+        std::memcpy(&st.hookshot[w], p, sizeof(HookSnap));
+    }
+  }
+}
+
 // The GDAT section.
 void write_game_data(SzmWriter& o, const MemfileSlot& st) noexcept {
   const usize at = o.begin_section(szm::kGameData);
@@ -519,6 +556,20 @@ void write_held(SzmWriter& o, const MemfileSlot& st) noexcept {
   o.end_section(at);
 }
 
+// The HOOK section.
+void write_hookshot(SzmWriter& o, const MemfileSlot& st) noexcept {
+  const auto saved = std::ranges::count_if(st.hookshot, [](const HookSnap& s) noexcept { return s.version != 0; });
+  if (saved == 0)
+    return;
+  const usize at = o.begin_section(szm::kHookshot);
+  o.write(game::kHookshotSnapshotVersion, static_cast<u32>(sizeof(HookSnap)), static_cast<u8>(saved));
+  for (const HookSnap& s : st.hookshot) {
+    if (s.version != 0)
+      o.write_raw(bytes_of(s));
+  }
+  o.end_section(at);
+}
+
 // The XTRA section.
 void write_extra(SzmWriter& o, const MemfileSlot& st) noexcept {
   if (!(st.have_vel || st.have_fall || st.have_savepos || st.have_restart || st.have_rng ||
@@ -594,6 +645,7 @@ Result<usize, SzmError> encode_szm(const MemfileSlot& st, std::string_view name,
   write_cuccos(o, st);
   write_held(o, st);
   write_extra(o, st);
+  write_hookshot(o, st);
 
   if (!o.ok)
     return Err(SzmError::BufferTooSmall);
@@ -624,7 +676,7 @@ Result<MemfileBuf, SzmError> encode_szm_alloc(const MemfileSlot& st, std::string
                     st.actor_count * szm::kActorRecordSize + st.actor_bb.size() +
                     st.cucco_count * szm::kCuccoRecordSize + st.held.actor_bb.size() +
                     st.held.ai_bb.size() + kCameraActionsMax * (16u + kActionBytes) +
-                    szm::kSlackBytes;
+                    sizeof(st.hookshot) + szm::kSlackBytes;
   auto buf = MemfileBuf::alloc(pool, cap);
   if (!buf)
     return Err(SzmError::OutOfMemory);
@@ -730,6 +782,8 @@ Result<void, SzmError> decode_szm(std::span<const u8> in, MemfileSlot& out_slot,
         return fail(SzmError::OutOfMemory);
     } else if (tag == szm::kExtra) {
       decode_extra(sub, out_slot);
+    } else if (tag == szm::kHookshot) {
+      decode_hookshot(sub, out_slot);
     }
   }
 

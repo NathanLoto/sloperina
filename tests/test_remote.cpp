@@ -2,6 +2,7 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,7 +15,10 @@
 #include "app/ui/osk.hpp"
 #include "fakes/fake_fs.hpp"
 #include "features/link/cheats.hpp"
+#include "game/builds.hpp"
+#include "game/env.hpp"
 #include "platform/input.hpp"
+#include "platform/memory.hpp"
 
 using namespace gz;
 using namespace gz::app;
@@ -254,6 +258,145 @@ void test_do_with_the_menu_closed() {
   run_script("do names/browse\n");
   out_has(" 1 err do: it opened something to type or pick in: that needs the menu\n");
   assert(!ms.is_open() && ms.current_page() == names && ms.page(names)->parent() == ms.root_page());
+}
+
+// The game's memory: one block of the test's own, which can be made read-only.
+class BlockMemory final : public platform::IMemory {
+ public:
+  uptr base = 0;
+  usize size = 0;
+  bool read_only = false;
+
+  void begin_frame() noexcept override {}
+  bool is_mapped(uptr addr, usize n, platform::MemPerms perm) noexcept override {
+    const bool write = (perm.raw() & static_cast<u32>(platform::MemPerm::Write)) != 0;
+    return addr >= base && n <= size && addr - base <= size - n && !(write && read_only);
+  }
+  Result<void, platform::MemError> read_bytes(uptr addr, std::span<u8> out) noexcept override {
+    if (!is_mapped(addr, out.size(), platform::MemPerm::Read))
+      return Err(platform::MemError::Unmapped);
+    std::memcpy(out.data(), reinterpret_cast<const void*>(addr), out.size());
+    return {};
+  }
+  Result<void, platform::MemError> write_bytes(uptr addr, std::span<const u8> in) noexcept override {
+    if (!is_mapped(addr, in.size(), platform::MemPerm::ReadWrite))
+      return Err(platform::MemError::Unmapped);
+    std::memcpy(reinterpret_cast<void*>(addr), in.data(), in.size());
+    return {};
+  }
+};
+
+template <typename T>
+T value_at(const u8* p) {
+  T v;
+  std::memcpy(&v, p, sizeof(T));
+  return v;
+}
+
+std::string hex(uptr v) {
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%#llx", static_cast<unsigned long long>(v));
+  return buf;
+}
+
+// poke: typed values written in order, aligned, at most 16, only where writable; nothing is
+// written on an error. peek's address is read by the same parser.
+void test_poke() {
+  alignas(8) static u8 poked[160];
+  static BlockMemory mem;
+  mem.base = reinterpret_cast<uptr>(poked);
+  mem.size = sizeof poked;
+  const game::GameEnv before = game::active_env();
+  game::set_active_env(game::GameEnv{&mem, mem.base, &game::kBuilds[1]});
+  const auto at = [](usize off) { return hex(reinterpret_cast<uptr>(poked) + off); };
+
+  run_script("poke " + at(0) + " u32 0xdeadbeef 12\n" +                                  // 1
+             "poke " + at(2) + " u32 1\n" +                                              // 2
+             "poke " + at(0).substr(2) + " u32 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n" +  // 3
+             "poke " + at(0) + " u32\n" +                                                // 4
+             "poke " + at(0) + " u32 0x100000000\n" +                                    // 5
+             "poke " + at(0) + " u32 5 zz\n" +                                           // 6
+             "poke 0 u32 1\npoke\npoke 0x u32 1\npoke 10000000000000000 u32 1\n" +       // 7-10
+             "poke " + at(0) + " u32 0x\n" +                                             // 11
+             "poke " + at(0) + " i32 1\n" +                                              // 12
+             "poke " + at(0) + " u8 256\n" +                                             // 13
+             "poke " + at(0) + " u8 -129\n" +                                            // 14
+             "poke " + at(0) + " f32 x\n" +                                              // 15
+             "poke " + at(0) + " u64 18446744073709551616\n" +                           // 16
+             "poke " + at(156) + " u32 1 2\n" +                                          // 17
+             "poke " + at(0) + " f64 1e5\n");                                            // 18
+  out_has(" 1 | " + at(0) + " was 0 now 0xdeadbeef\n");
+  out_has(" 1 | " + at(4) + " was 0 now 0xc\n");
+  out_has(" 1 ok poke " + at(0) + " u32 2\n");
+  assert(value_at<u32>(poked) == 0xdeadbeefu && value_at<u32>(poked + 4) == 12);
+  out_has(" 2 err poke: " + at(2) + " isn't aligned to u32\n");
+  out_has(" 3 err poke: a hex address, a type (u8 u16 u32 u64 f32 f64), then 1 to 16 values\n");
+  out_has(" 4 err poke: a hex address, a type");
+  out_has(" 5 err poke: 0x100000000 doesn't fit in u32\n");
+  out_has(" 6 err poke: zz doesn't fit in u32\n");
+  out_has(" 7 err poke: 0 isn't writable\n");
+  out_has(" 8 err poke: a hex address, a type");
+  out_has(" 9 err poke: a hex address, a type");
+  out_has(" 10 err poke: a hex address, a type");
+  out_has(" 11 err poke: 0x doesn't fit in u32\n");
+  out_has(" 12 err poke: a hex address, a type");
+  out_has(" 13 err poke: 256 doesn't fit in u8\n");
+  out_has(" 14 err poke: -129 doesn't fit in u8\n");
+  out_has(" 15 err poke: x isn't a number\n");
+  out_has(" 16 err poke: 18446744073709551616 doesn't fit in u64\n");
+  out_has(" 17 err poke: " + at(156) + " isn't writable\n");  // the second value is past the end
+  out_has(" 18 err poke: 1e5 isn't a number\n");
+  for (usize i = 8; i < sizeof poked; ++i)
+    assert(poked[i] == 0);
+
+  run_script("poke " + at(8) + " u8 -1 0x7f -128\n" +                                    // 1
+             "poke " + at(12) + " U16 -2 65535\n" +                                      // 2
+             "poke " + at(16) + " u64 0x1122334455667788 18446744073709551615\n" +       // 3
+             "poke " + at(32) + " f32 1.5 -2\n" +                                        // 4
+             "poke " + at(40) + " u32 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0xffffffff\n" +  // 5
+             "poke " + at(104) + " f64 0.1 -2.5\n" +                                     // 6
+             "poke " + at(108) + " f64 1\n" +                                            // 7
+             "poke " + at(120) + " f64 y\n" +                                            // 8
+             "poke " + at(120) + " f64 0.3 -.25 123456.789 1234567890123456\n");         // 9
+  assert(poked[8] == 0xff && poked[9] == 0x7f && poked[10] == 0x80 && poked[11] == 0);
+  out_has(" 1 | " + at(8) + " was 0 now 0xff\n");
+  assert(value_at<u16>(poked + 12) == 0xfffe && value_at<u16>(poked + 14) == 0xffff);
+  out_has(" 2 ok poke " + at(12) + " U16 2\n");
+  assert(value_at<u64>(poked + 16) == 0x1122334455667788ull && value_at<u64>(poked + 24) == ~u64{0});
+  assert(value_at<f32>(poked + 32) == 1.5f && value_at<f32>(poked + 36) == -2.0f);
+  out_has(" was 0 now 1.5\n");
+  out_has(" was 0 now -2\n");
+  out_has(" 4 ok poke " + at(32) + " f32 2\n");
+  out_has(" 5 ok poke " + at(40) + " u32 16\n");
+  assert(value_at<u32>(poked + 40 + 60) == 0xffffffffu);
+  assert(value_at<f64>(poked + 104) == 0.1 && value_at<f64>(poked + 112) == -2.5);
+  out_has(" was 0 now 0.10000000000000001\n");
+  out_has(" was 0 now -2.5\n");
+  out_has(" 6 ok poke " + at(104) + " f64 2\n");
+  out_has(" 7 err poke: " + at(108) + " isn't aligned to f64\n");
+  out_has(" 8 err poke: y isn't a number\n");
+  assert(value_at<f64>(poked + 120) == 0.3 && value_at<f64>(poked + 128) == -0.25);
+  assert(value_at<f64>(poked + 136) == 123456.789 && value_at<f64>(poked + 144) == 1234567890123456.0);
+  for (usize i = 152; i < sizeof poked; ++i)
+    assert(poked[i] == 0);
+
+  run_script("poke " + at(0) + " u32 5\n");
+  out_has(" was 0xdeadbeef now 0x5\n");
+  mem.read_only = true;
+  run_script("poke " + at(0) + " u32 7\npeek " + at(0) + " 8\npeek\npeek 10000000000000000\npeek zz\npeek " +
+             at(0).substr(2) + " 8\n");  // the address without 0x
+  mem.read_only = false;
+  out_has(" 1 err poke: " + at(0) + " isn't writable\n");
+  out_has(" 2 | +00000 0000000c00000005\n");
+  out_has(" 2 ok peek " + at(0) + " 8\n");
+  out_has(" 3 err peek: a hex address, then how many bytes (up to 256)\n");
+  out_has(" 4 err peek: a hex address, then how many bytes (up to 256)\n");
+  out_has(" 5 err peek: a hex address, then how many bytes (up to 256)\n");
+  out_has(" 6 | +00000 0000000c00000005\n");
+  out_has(" 6 ok peek " + at(0) + " 8\n");
+  assert(value_at<u32>(poked) == 5);
+
+  game::set_active_env(before);
 }
 
 }  // namespace
@@ -567,6 +710,7 @@ int main() {
 
   test_rows_that_rebuild_their_page();
   test_do_with_the_menu_closed();
+  test_poke();
 
   // remote_toggle parsing shared by feature verbs.
   static_assert(remote_toggle("", false) == true && remote_toggle("off", true) == false);

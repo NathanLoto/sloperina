@@ -66,6 +66,7 @@ constexpr f32 kThumbW = 0.55f;
 constexpr f32 kIndentEm = 0.5f;
 constexpr f32 kSqueeze = 0.7f;
 constexpr f32 kGlyphEm = 1.75f;
+constexpr i32 kMenuXPermille = 20, kMenuYPermille = 40;
 
 struct GRow {
   u8 kind = kText;
@@ -219,6 +220,18 @@ void set_item(const TextPanel& panel, usize row, GRow& g) noexcept {
                                                                                   : kItem;
   if (g.kind == kGap && n > 0)
     g.kind = kLine;
+}
+
+void get_menu_position(MenuPosition position, i32& x, i32& y) noexcept {
+  switch (position) {
+    case MenuPosition::UnderDPad:   x =  35; y = 345; break;
+    case MenuPosition::UnderItem:   x = 965; y = 345; break;
+    case MenuPosition::TopLeft:     x =  20; y =  40; break;
+    case MenuPosition::TopRight:    x = 980; y =  40; break;
+    case MenuPosition::BottomLeft:  x =  20; y = 960; break;
+    case MenuPosition::BottomRight: x = 980; y = 960; break;
+    default:                        x = 500; y = 500; break;
+  }
 }
 
 // The numbers that form columns, by their first cell.
@@ -1609,18 +1622,21 @@ void draw_menu_moving(const TextPanel& panel, f32 x, f32 y, f32 w, f32 h, f32 va
 }  // namespace
 
 // The menu's rows (gz's grid: the title, a gap, items, a gap and the hint, each counted as the tallest
-// row) that fit between its top, under the HUD's D-pad, and the margin at this scale.
-i32 menu_rows_for(i32 area_h, f32 fp) noexcept {
+// row) that fit between its top and the margin at this scale.
+i32 menu_rows_for(i32 area_h, f32 fp, MenuPosition position) noexcept {
+  i32 x = 0, y = 0;
+  get_menu_position(position, x, y);
+  
   const i32 scale = static_cast<i32>(fp * static_cast<f32>(kScaleOne) + 0.5f);
-  const i32 menu_y = area_h * 345 / 1000;
   const i32 margin = 8 * scale / kScaleOne;
+  const i32 menu_y = (position >= MenuPosition::NOT_CENTERED) ? (area_h * y / 1000) : (margin * 2);
   const i32 space = area_h - menu_y - margin;
   f32 f = static_cast<f32>(space) * kScaleOne / static_cast<f32>(scale) - 2.0f * kMenuPadFp - 2.0f * kMenuEdgeY -
           kRowFp[kGap].height - kGuideFp;
   f -= kTitleGapFp - kRowFp[kGap].height;
   f += 2.0f * (kRowUnitFp - kRowFp[kGap].height) - (kRowFp[kTitle].height - kRowUnitFp);
   const i32 fit = f > 0.0f ? static_cast<i32>(f / kRowUnitFp) : 0;
-  return std::clamp(fit, 6, 26);
+  return std::clamp(fit, 6, static_cast<i32>(kPanelRows));
 }
 
 // The control guide: its lines of hint words (button names as glyphs) on
@@ -1839,14 +1855,24 @@ void emit_menu_panel_gpu(const TextPanel& panel, i32 tex_w, i32 tex_h) noexcept 
   plan_numbers(g_grid);
   const MenuSize size = menu_size(g_grid);
 
-  // the box: at gz's place for the menu, under the HUD's D-pad, kept inside the margin
+  // the box: at gz's place for the menu, kept inside the margin
   const i32 margin = 8 * g_scale / kScaleOne;
-  const i32 x = tex_w * 35 / 1000, y = tex_h * 345 / 1000;
+  i32 px = 0, py = 0;
+  get_menu_position(panel.menu_position, px, py);
+  i32 x = (tex_w * px / 1000);
+  i32 y = (tex_h * py / 1000);
+  
+  
+  // const i32 x = tex_w * kMenuXPermille / 1000, y = tex_h * kMenuYPermille / 1000;
   i32 w = size.w, h = size.h;
-  w = std::min(w, tex_w - x - margin);
-  h = std::min(h, tex_h - y - margin);
+  w = std::min(w, tex_w - margin);
+  h = std::min(h, tex_h - margin);
   if (w <= 0 || h <= 0)
     return;
+  x -= w * px / 1000;
+  if (panel.menu_position < MenuPosition::NOT_CENTERED) 
+    y -= h * py / 1000;
+    
   f32 bw = static_cast<f32>(w), bh = static_cast<f32>(h);
   const u64 now = platform::monotonic_ticks();
   menu_box_size(panel, bw, bh, now, bw, bh);

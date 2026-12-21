@@ -49,19 +49,23 @@ void test_round_trip_and_debounce() {
   test::FakeFileSystem fs;
   assert(load_settings(fs).has_value());  // missing file is fine
   core_settings().menu_scale = 48;
+  core_settings().menu_position = render::MenuPosition::BottomRight;
   core_settings().frame_advance = true;
   binds().set_mask(Command::MenuOpen, btn::L | btn::R);
 
   assert(save_settings(fs).has_value());
   const auto saved = fs.read_text(kSettingsPath);
   assert(saved.find("menu_size=3\n") != std::string::npos);
+  assert(saved.find("menu_position=3\n") != std::string::npos);
   assert(saved.find("frame_advance=1\n") != std::string::npos);
 
   core_settings().menu_scale = 32;
+  core_settings().menu_position = render::MenuPosition::TopLeft;
   core_settings().frame_advance = false;
   binds().reset_defaults();
   assert(load_settings(fs).has_value());
   assert(core_settings().menu_scale == 48);
+  assert(core_settings().menu_position == render::MenuPosition::BottomRight);
   assert(core_settings().frame_advance == true);
   assert(binds().mask(Command::MenuOpen) == (btn::L | btn::R));
   binds().reset_defaults();
@@ -89,7 +93,7 @@ void test_legacy_migration_and_clamping() {
   // Version 0 file: CRLF, legacy keys, out-of-range/malformed values, leading whitespace, unknown key.
   put(fs, kSettingsPath,
       "frame_advance=1\r\nframe_advance_button=1\nlevitate_speed=20.5\nlevitate_move_speed=0\n"
-      "opacity=55\nmenu_size=2\nlevitate=2\nbind_menu=\nbind_freecam=unbound\nbind_return=nonsense\n"
+      "opacity=55\nmenu_size=2\nmenu_position=99\nlevitate=2\nbind_menu=\nbind_freecam=unbound\nbind_return=nonsense\n"
       "watches=131079\nwatch_label_1=height\nwatch_position=6\nwatch_x=500\nwatch_y=1001\n"
       "input_display_position=4\ninput_display_style=7\nsave_backup_kinds=3\nhitbox_styles=201\n"
       "hitbox_collectables=5\ninteraction_range_parts=10\n levitate_through_walls=0\n"
@@ -98,6 +102,7 @@ void test_legacy_migration_and_clamping() {
   auto& lev = features::levitate_feature();
   lev.move_speed = 6;
   lev.no_collision = true;
+  cs.menu_position = render::MenuPosition::UnderDPad;
   w.input_display_corner = 1;
   w.input_display_style = 1;
   features::savebackup_feature().backup_kinds = 1;
@@ -111,6 +116,7 @@ void test_legacy_migration_and_clamping() {
   assert(binds().bind(Command::Freecam) == *parse_bind("R + rs-up"));
   assert(lev.speed == 20 && lev.move_speed == 6 && lev.enabled && lev.no_collision);
   assert(cs.menu_opacity == 50 && cs.menu_scale == 40 && cs.lang_index == 0);
+  assert(cs.menu_position == render::MenuPosition::UnderDPad);  // invalid persisted value leaves it unchanged
   using features::BuiltinWatch;
   assert(w.builtin_enabled(BuiltinWatch::X) && w.builtin_enabled(BuiltinWatch::Y) &&
          w.builtin_enabled(BuiltinWatch::Z) && w.builtin_enabled(BuiltinWatch::JsHeight));

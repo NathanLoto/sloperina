@@ -1271,6 +1271,7 @@ bool MemfileFeature::save_slot(usize s) noexcept {
     staging.time_sec = *t;
   }
   memfile_camera_take(staging);
+  capture_hookshots(staging);
 
   load_slot_ = s;
   world_hook(env.build->wm_on_save);
@@ -1603,12 +1604,19 @@ void MemfileFeature::begin_camera_or_finish(const MemfileSlot& st) noexcept {
   }
 }
 
+void MemfileFeature::begin_hookshot_or_camera(const MemfileSlot& st) noexcept {
+  if (begin_hookshot_restore(st))
+    set_phase(Phase::Hookshot);
+  else
+    begin_camera_or_finish(st);
+}
+
 void MemfileFeature::begin_held_or_camera(const MemfileSlot& st) noexcept {
   if (held_restore_possible(st)) {
     begin_held_restore();
     set_phase(Phase::Held);
   } else {
-    begin_camera_or_finish(st);
+    begin_hookshot_or_camera(st);
   }
 }
 
@@ -1667,6 +1675,12 @@ void MemfileFeature::step_post_move(const MemfileSlot& st) noexcept {
 
   if (phase_ == Phase::Held) {
     if (step_held_restore(st, load_slot_, phase_frames_))
+      begin_hookshot_or_camera(st);
+    return;
+  }
+
+  if (phase_ == Phase::Hookshot) {
+    if (step_hookshot_restore(st, load_slot_, phase_frames_, fast_load_))
       begin_camera_or_finish(st);
     return;
   }

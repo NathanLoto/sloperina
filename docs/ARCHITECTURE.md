@@ -217,6 +217,7 @@ src/
 │   │   ├── memfile_szm.cpp       # .szm binary format encode/decode
 │   │   ├── memfile_actors.hpp/.cpp # Actor, Blackboard, held-actor & Cucco state capture/restore
 │   │   ├── memfile_camera.cpp    # Player camera component capture & post-load restore
+│   │   ├── memfile_hookshot.cpp  # Hookshot storage capture & post-load restore (1.0.0)
 │   │   ├── memfile_browser.cpp   # SD folder/file browser & slot/import/delete UI pages
 │   │   └── savebackup.hpp / .cpp # Automatic SD save mirror & named/numbered archives + caption refresh
 │   ├── views/
@@ -393,7 +394,7 @@ Concrete freestanding, NVN, and architectural notes to keep in mind for ongoing 
   - All Layer 5 features access guest memory and build offsets through `game::active_env()` (zero direct `platform::safe_mem()` calls in `src/features/`), `GameData` provides `consteval GdField<T>` typed handles, and `BuildOffsets` uses `ReqOff`/`OptOff` so missing offsets are a `consteval` compile error for both `1.0.0` and `1.1.1`.
   - Layer 3 (`render/nvn_hook`) exposes `NvnTraceHooks` for `features/debug/frametrace`, and Layer 4 (`app/feature`) exposes optional `on_module_init`, `on_input(InputArbitrator&)`, `on_frame_end()`, and `on_ui_frame()` hooks — no `L3 -> L5` dependency, and `L4 -> L5` only where the frame loop and remote control name a feature (see the note under 1.3).
   - `platform::IFileSystem` path joining with Horizon mount prefixes (e.g. `"save:"`) must always insert `'/'` (`"save:/child"`, not `"save:child"`).
-  - Each practice/debug capability is a single-responsibility bolt-on `Feature` (39 total registered in `src/features/registry.cpp`), with `SmallFn<Sig, 24>` / `SmallAction<24>` powering zero-heap menu callbacks, `ChoiceData` enum overloads, and dynamic `on_enter` pages; `memfile` is split into 5 files (`memfile`, `memfile_szm`, `memfile_actors`, `memfile_camera`, `memfile_browser`).
+  - Each practice/debug capability is a single-responsibility bolt-on `Feature` (39 total registered in `src/features/registry.cpp`), with `SmallFn<Sig, 24>` / `SmallAction<24>` powering zero-heap menu callbacks, `ChoiceData` enum overloads, and dynamic `on_enter` pages; `memfile` is split into 6 files (`memfile`, `memfile_szm`, `memfile_actors`, `memfile_camera`, `memfile_hookshot`, `memfile_browser`).
 - **Dual remote protocol support:** `src/app/remote.cpp` supports both `tools/remote.py`'s `sd:/sloperinaGZ/remote/cmd.txt` -> `out.txt` (`id <tag>`, `<frame> <tag> <line> ok|err ...`, `<frame> <tag> end`) and direct `sd:/sloperinaGZ/remote_cmd.txt` -> `remote_out.txt`.
 - **Generated tables & host test caching:** Generated C11 tables live in `src/game/generated/` with C++23 `std::span` adapters (`gz::game::data::*`), `tools/gendata.py` and `tools/actornames.py` emit there directly, and `GD_STR_*` constants live in `data.h` to avoid circular header dependencies. `Makefile` tracks header dependencies via `-MMD -MP`, caches shared host library objects (`.SECONDARY: $(HOST_LIB_OBJS)`) into `obj/host_lib/libhost.a`, and links each of the 14 unit test binaries against the archive.
 
