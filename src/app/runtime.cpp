@@ -157,8 +157,9 @@ struct RootCategory {
   std::span<const std::string_view> pages;
 };
 
-constexpr std::array<std::string_view, 6> kLinkPages = {
-    "status", "scene interaction", "position", "actions", "equips", "lank / lonk mode (beta)",
+// (link > equips is an action of link_menu's, opening its picker: not a page)
+constexpr std::array<std::string_view, 5> kLinkPages = {
+    "status", "scene interaction", "position", "actions", "lank / lonk mode (beta)",
 };
 constexpr std::array<std::string_view, 2> kSavePages = {"save management", "memfiles"};
 constexpr std::array<std::string_view, 5> kSettingsPages = {
@@ -800,6 +801,7 @@ void publish_ui_frame(MenuSystem& ms) noexcept {
   ui_buf.input_display.visible = false;
   ui_buf.guide.visible = false;
   ui_buf.splash.visible = false;
+  ui_buf.quick_pick.visible = false;
   ui_buf.log_notices.count = 0;
   if (ui::osk().active())
     ui::osk().render(ui_buf.menu);
@@ -989,6 +991,7 @@ void on_frame() noexcept {
 
   arb.block_game = menu_has_input(ms);
   arb.hide_from_game = 0;
+  arb.hide_from_all = 0;
   run_frame_steps(ms, arb);
 
   publish_ui_frame(ms);

@@ -11,18 +11,22 @@
 #include "app/lang.hpp"
 #include "app/job_queue.hpp"
 #include "app/remote_args.hpp"
+#include "app/settings.hpp"
 #include "app/ui/builder.hpp"
 #include "core/containers.hpp"
 #include "core/hash.hpp"
 #include "core/string.hpp"
 #include "features/link/age.hpp"
+#include "features/debug/menu_keys.hpp"
 #include "features/link/hsstore.hpp"
 #include "features/views/watches.hpp"
 #include "game/env.hpp"
 #include "game/gamedata.hpp"
 #include "game/generated/data.h"
 #include "game/link.hpp"
+#include "game/nav_state.hpp"
 #include "game/pouch.hpp"
+#include "platform/input.hpp"
 #include "platform/log.hpp"
 #include "render/ui_frame.hpp"
 
@@ -118,7 +122,7 @@ u32 is_get_hash(std::string_view item) noexcept { return prefixed_hash("IsGet.",
 
 // --- queued pouch work (one game call a frame, as the game's own event nodes) -----------------
 
-enum class JobKind : u8 { Gear = 2, Unequip, Refresh, Upgrade, Ocarina, Containers = 0x20 };
+enum class JobKind : u8 { Gear = 2, Unequip, Refresh, Upgrade, Ocarina, Equip, Containers = 0x20 };
 
 app::JobKey job_key(JobKind kind, u32 n) noexcept { return app::make_job_key(std::to_underlying(kind), n); }
 
@@ -1383,97 +1387,382 @@ void text_hs_storage(StringSink& out) noexcept {
   app::trf(out, "hookshot storage: %s", have.c_str());
 }
 
-// The game's item names as the inventory menus call them.
-void format_worn_name(std::string_view game_name, StringSink& out) noexcept {
-  if (game_name.empty()) {
-    out.cat("none");
+// --- link > equips: the gz equipment picker --------------------------------------------------------
+
+// Link's gear picked over the running game, drawn as the game's item wheel: a row per kind (swords,
+// shields, tunics, boots, ocarinas, masks and the lens), d-left/right along it, d-up/down the next
+// kind, A puts the picked one on, B leaves, minus its options. One not owned is given and put on,
+// only put on, or can't be picked, as that kind's option says (settings.ini unowned_<kind>).
+enum Unowned : i32 { kUnownedGive, kUnownedWearOnly, kUnownedLocked };
+constexpr std::array<std::string_view, 3> kUnownedNames = {"give and equip", "equip only", "can't pick"};
+
+struct EquipChoice {
+  std::string_view name;
+  const char* actor;       // PlayerStatus.Equip* ("": nothing)
+  std::string_view label;  // its inventory item (find_item), none for nothing
+  GamePic pic;
+};
+constexpr auto kSwordChoices = std::to_array<EquipChoice>({
+    {"no sword", "", {}, GamePic::None},
+    {"kokiri sword", "Weapon_Sword_Kokiri", "kokiri sword", GamePic::SwordKokiri},
+    {"master sword", "Weapon_Sword_Master", "master sword", GamePic::SwordMaster},
+    {"giant's knife", "Weapon_Sword_Giant", "giant's knife", GamePic::SwordGiant},
+    {"broken giant's knife", "Weapon_Sword_BrokenGiant", "broken giant's knife", GamePic::SwordBroken},
+    {"biggoron's sword", "Weapon_Sword_Biggoron", "biggoron's sword", GamePic::SwordBiggoron},
+});
+constexpr auto kShieldChoices = std::to_array<EquipChoice>({
+    {"no shield", "", {}, GamePic::None},
+    {"deku shield", "Weapon_Shield_Deku", "deku shield", GamePic::ShieldDeku},
+    {"hylian shield", "Weapon_Shield_Hylian", "hylian shield", GamePic::ShieldHylian},
+    {"mirror shield", "Weapon_Shield_Mirror", "mirror shield", GamePic::ShieldMirror},
+});
+constexpr auto kTunicChoices = std::to_array<EquipChoice>({
+    // its own name gets no icon on the wheel; the child's tunic is the same green one
+    {"kokiri tunic", "Armor_Adult_Normal", {}, GamePic::TunicKokiri},
+    {"goron tunic", "Armor_Adult_Goron", "goron tunic", GamePic::TunicGoron},
+    {"zora tunic", "Armor_Adult_Zora", "zora tunic", GamePic::TunicZora},
+});
+// The Kokiri boots are no item (worn: none), so on the game's wheel they're the empty box.
+constexpr auto kBootsChoices = std::to_array<EquipChoice>({
+    {"kokiri boots", "", {}, GamePic::BootsKokiri},
+    {"iron boots", "Armor_Adult_HeavyBoot", "iron boots", GamePic::BootsIron},
+    {"hover boots", "Armor_Adult_HoverBoot", "hover boots", GamePic::BootsHover},
+});
+// The ocarina Link owns (as link > inventory's ocarina): no ocarina takes it away.
+constexpr auto kOcarinaChoices = std::to_array<EquipChoice>({
+    {"no ocarina", "", {}, GamePic::None},  // on the wheel: always last
+    {"fairy ocarina", "Item_Ocarina_Fairy", "fairy ocarina", GamePic::OcarinaFairy},
+    {"ocarina of time", "Item_Ocarina_Time", "ocarina of time", GamePic::OcarinaTime},
+});
+// The head slot (PlayerStatus.EquipHeadArmor, murmur3): a mask or the lens of truth.
+constexpr u32 kGdStrHeadArmor = 0x59D9C7B3u;
+constexpr auto kHeadChoices = std::to_array<EquipChoice>({
+    {"no mask or lens", "", {}, GamePic::None},
+    {"keaton mask", "Armor_Child_Mask_Keaton", "keaton mask", GamePic::MaskKeaton},
+    {"skull mask", "Armor_Child_Mask_Skull", "skull mask", GamePic::MaskSkull},
+    {"spooky mask", "Armor_Child_Mask_Spooky", "spooky mask", GamePic::MaskSpooky},
+    {"bunny hood", "Armor_Child_Mask_Bunny", "bunny hood", GamePic::MaskBunny},
+    {"goron mask", "Armor_Child_Mask_Goron", "goron mask", GamePic::MaskGoron},
+    {"zora mask", "Armor_Child_Mask_Zora", "zora mask", GamePic::MaskZora},
+    {"gerudo mask", "Armor_Child_Mask_Gerudo", "gerudo mask", GamePic::MaskGerudo},
+    {"mask of truth", "Armor_Child_Mask_Truth", "truth mask", GamePic::MaskTruth},
+    {"fairy-kid mask", "Armor_Child_Mask_Amiibo0", "fairy-kid mask", GamePic::MaskFairyKid},
+    {"princess mask", "Armor_Child_Mask_Amiibo1", "princess mask", GamePic::MaskPrincess},
+    {"lenses of truth", "Armor_GlassTruth", "lens of truth", GamePic::Lens},
+});
+static_assert(kSwordChoices.size() <= render::kQuickPickMax && kShieldChoices.size() <= render::kQuickPickMax &&
+              kHeadChoices.size() <= render::kQuickPickMax);
+
+struct EquipKind {
+  std::string_view name;  // for the log and the notice
+  u32 field;              // PlayerStatus.Equip*
+  std::span<const EquipChoice> choices;
+  std::string_view plural;  // the picker's title, and its d-up/down prompts
+  bool box_last;            // by type, the empty one after the rest (else first)
+};
+enum : i32 { kKindSword, kKindShield, kKindTunic, kKindBoots, kKindOcarina, kKindHead, kKindCount };
+constexpr std::array<EquipKind, kKindCount> kEquipKinds = {{
+    {"sword", GD_STR_SWORD, kSwordChoices, "Swords", true},
+    {"shield", GD_STR_SHIELD, kShieldChoices, "Shields", true},
+    {"tunic", GD_STR_TUNIC, kTunicChoices, "Tunics", true},
+    {"boots", GD_STR_BOOTS, kBootsChoices, "Boots", false},
+    {"ocarina", GD_STR_OCARINA, kOcarinaChoices, "Ocarinas", true},
+    {"masks and lens", kGdStrHeadArmor, kHeadChoices, "Masks and Lens", true},
+}};
+constexpr std::array<i32, kKindCount> kNoneWanted = [] {
+  std::array<i32, kKindCount> a{};
+  a.fill(-1);
+  return a;
+}();
+constinit std::array<i32, kKindCount> g_unowned{};  // Unowned, per kind (default: give)
+
+struct EquipPicker {
+  bool open = false;
+  i32 kind = 0;
+  i32 picked = 0;
+  std::array<i32, kKindCount> wanted = kNoneWanted;  // a choice queued to be put on (its row shows it until it is)
+};
+constinit EquipPicker g_pick{};
+constinit i32 g_last_kind = 0;  // the kind link > equips opens the picker on: the last one shown (kept)
+constinit u16 g_equip_options_page = app::MenuBuilder::kNoPage;  // minus in the picker: the unowned settings
+constinit bool g_pick_in_options = false;  // the picker waits while its options page is open
+
+i32 choice_count(i32 kind) noexcept { return static_cast<i32>(kEquipKinds[static_cast<usize>(kind)].choices.size()); }
+const EquipChoice& choice_at(i32 kind, i32 i) noexcept {
+  return kEquipKinds[static_cast<usize>(kind)].choices[static_cast<usize>(i)];
+}
+
+bool equip_owned(i32 kind, i32 i) noexcept {
+  const EquipChoice& c = choice_at(kind, i);
+  if (c.label.empty())
+    return true;
+  const inv_item_t* item = find_item(c.label);
+  return item && get_owned(item);
+}
+
+bool equip_pickable(i32 kind, i32 i) noexcept {
+  return kind == kKindOcarina || g_unowned[static_cast<usize>(kind)] != kUnownedLocked || equip_owned(kind, i);
+}
+
+// The choice Link wears now, or -1.
+i32 worn_choice(i32 kind) noexcept {
+  if (kind == kKindOcarina)
+    return pouch_ocarina();
+  const auto gd = game::active_gamedata();
+  const auto worn = gd.has_value() ? gd->get_str(kEquipKinds[static_cast<usize>(kind)].field) : std::nullopt;
+  if (!worn.has_value())
+    return -1;
+  const std::string_view w = worn->view();
+  for (i32 i = 0; i < choice_count(kind); ++i) {
+    if (w == choice_at(kind, i).actor)
+      return i;
+  }
+  return -1;
+}
+
+// Steps: 0 write PlayerStatus.Equip* and re-apply Link's gear (as taking gear off does), 1 redraw
+// the HUD. Queued after the give's own jobs (a big sword taken off), so it runs last.
+// args: kind, choice.
+app::JobStatus job_equip(app::JobState& st) noexcept {
+  const i32 kind = static_cast<i32>(st.args[0]);
+  const EquipKind& k = kEquipKinds[static_cast<usize>(kind)];
+  const EquipChoice& c = choice_at(kind, static_cast<i32>(st.args[1]));
+  i32& wanted = g_pick.wanted[static_cast<usize>(kind)];
+  if (st.step == 0) {
+    const auto gd = game::active_gamedata();
+    if (!gd.has_value() || !gd->set_str(k.field, c.actor)) {
+      wanted = -1;
+      return app::JobStatus::Done;
+    }
+    const uptr owner = game::link_equip_owner();
+    if (!owner) {
+      platform::log_printf("%.*s: owner of Link's equipment not found", app::pf_len(c.name), c.name.data());
+      wanted = -1;
+      return app::JobStatus::Done;
+    }
+    game::equip_all_now(owner);
+    return app::JobStatus::Continue;
+  }
+  (void)game::hud_refresh_now();
+  wanted = -1;
+  platform::log_printf("%.*s = %.*s", app::pf_len(k.name), k.name.data(), app::pf_len(c.name), c.name.data());
+  return app::JobStatus::Done;
+}
+
+void equip_choice(i32 kind, i32 i) noexcept {
+  if (kind < 0 || kind >= kKindCount || i < 0 || i >= choice_count(kind))
+    return;
+  const EquipChoice& c = choice_at(kind, i);
+  if (kind == kKindOcarina) {  // owning it is having it
+    set_ocarina(i);
+    render::post_noticef("ocarina: %.*s", app::pf_len(c.name), c.name.data());
     return;
   }
-  struct WornMap {
-    std::string_view game;
-    std::string_view shown;
-  };
-  static constexpr auto kWornNames = std::to_array<WornMap>({
-      {"Weapon_Sword_Kokiri", "kokiri sword"},
-      {"Weapon_Sword_Master", "master sword"},
-      {"Weapon_Sword_Giant", "giant's knife"},
-      {"Weapon_Sword_BrokenGiant", "broken giant's knife"},
-      {"Weapon_Sword_Biggoron", "biggoron's sword"},
-      {"Weapon_Shield_Deku", "deku shield"},
-      {"Weapon_Shield_Hylian", "hylian shield"},
-      {"Weapon_Shield_Mirror", "mirror shield"},
-      {"Armor_Adult_Goron", "goron tunic"},
-      {"Armor_Adult_Zora", "zora tunic"},
-      {"Armor_Adult_HeavyBoot", "iron boots"},
-      {"Armor_Adult_HoverBoot", "hover boots"},
-      {"Item_Ocarina_Fairy", "fairy ocarina"},
-      {"Item_Ocarina_Time", "ocarina of time"},
-      {"Item_Arrow_Fire", "fire arrow"},
-      {"Item_Arrow_Ice", "ice arrow"},
-      {"Item_Arrow_Light", "light arrow"},
-  });
-  for (const auto& w : kWornNames) {
-    if (game_name == w.game) {
-      out.cat(w.shown);
-      return;
+  if (!equip_owned(kind, i) && g_unowned[static_cast<usize>(kind)] == kUnownedGive) {
+    if (const inv_item_t* item = find_item(c.label)) {
+      const auto at = std::ranges::find(g_big_swords.items, item);
+      const bool group_ok = g_big_swords.n == 3 && g_big_swords.items[0] && g_big_swords.items[1] &&
+                            g_big_swords.items[2];
+      if (at != g_big_swords.items.end() && group_ok)  // one big sword at a time, as inventory > big sword
+        set_owned_group(&g_big_swords, static_cast<i32>(at - g_big_swords.items.begin()) + 1);
+      else
+        set_owned(item, true);
     }
   }
-  // Anything else: drop the Weapon_/Armor_/Item_ prefix and its category, split the words, lower
-  // case.
-  static constexpr auto kPrefixes = std::to_array<std::string_view>({
-      "Weapon_Sword_", "Weapon_Shield_", "Weapon_", "Armor_Adult_", "Armor_Child_", "Armor_", "Item_",
-  });
-  for (const auto p : kPrefixes) {
-    if (game_name.starts_with(p)) {
-      game_name.remove_prefix(p.size());
+  g_pick.wanted[static_cast<usize>(kind)] = i;
+  (void)app::job_queue().submit(job_key(JobKind::Equip, static_cast<u32>(kind)), job_equip,
+                                {static_cast<u64>(kind), static_cast<u64>(i), 0, 0});
+  render::post_noticef("equipped: %.*s", app::pf_len(c.name), c.name.data());
+}
+
+// A choice's name as the game's menus write it: each word capitalised but "of", "or" and "and"
+// (after a hyphen too: "Fairy-Kid Mask"), and the game's own spellings where they differ.
+FixedString<32> game_title(std::string_view name) noexcept {
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 1> kOwn = {{
+      {"biggoron's sword", "Biggoron Sword"},
+  }};
+  for (const auto& [from, to] : kOwn)
+    if (name == from)
+      return FixedString<32>(to);
+  FixedString<32> out;
+  usize i = 0;
+  while (i < name.size()) {
+    usize j = i;
+    while (j < name.size() && name[j] != ' ' && name[j] != '-')
+      ++j;
+    const std::string_view word = name.substr(i, j - i);
+    const bool small = i > 0 && (word == "of" || word == "or" || word == "and");
+    for (usize k = 0; k < word.size(); ++k) {
+      const char ch = word[k];
+      out.push_back(k == 0 && !small && ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A') : ch);
+    }
+    if (j < name.size())
+      out.push_back(name[j]);
+    i = j + 1;
+  }
+  return out;
+}
+
+// The gz picker's order, as the game's wheel: by type, the empty box last where the kind has it so,
+// the one worn first, the empty box too when nothing is worn (but no ocarina: always last). Returns the count.
+i32 box_choice(i32 kind) noexcept;
+constexpr usize kPickMax = render::kQuickPickMax;
+i32 pick_order(i32 kind, std::array<i32, kPickMax>& order) noexcept {
+  const EquipKind& kd = kEquipKinds[static_cast<usize>(kind)];
+  const i32 n = std::min<i32>(choice_count(kind), static_cast<i32>(kPickMax));
+  const i32 box = box_choice(kind);
+  i32 k = 0;
+  for (i32 c = 0; c < n; ++c)
+    if (c != box || !kd.box_last)
+      order[static_cast<usize>(k++)] = c;
+  if (box >= 0 && kd.box_last)
+    order[static_cast<usize>(k++)] = box;
+  const i32 wanted = g_pick.wanted[static_cast<usize>(kind)];
+  const i32 worn = wanted >= 0 ? wanted : worn_choice(kind);
+  for (i32 i = 1; i < k; ++i)
+    if (order[static_cast<usize>(i)] == worn && !(worn == box && kind == kKindOcarina)) {
+      std::rotate(order.begin(), order.begin() + i, order.begin() + i + 1);
       break;
     }
+  return k;
+}
+
+// The gz picker: over the game, as the actor browser (the menu closes and the game runs on), centred
+// on a black panel; its buttons are its own till it ends (equip_pick_frame). Starts on the one worn.
+void open_equip_pick(i32 kind) noexcept {
+  g_pick.kind = kind;
+  g_last_kind = kind;
+  g_pick.picked = 0;  // a place in pick_order: the one worn is first
+  g_pick.open = true;
+  app::menu_system().set_open(false);
+}
+
+void equip_pick_ui_frame(render::UiFrame& ui) noexcept {
+  if (!g_pick.open || app::menu_system().is_open())
+    return;
+  const i32 kind = g_pick.kind;
+  std::array<i32, kPickMax> order{};
+  const i32 n = pick_order(kind, order);
+  render::QuickPickFrame& qp = ui.quick_pick;
+  qp = {};
+  qp.visible = true;
+  qp.count = static_cast<u8>(n);
+  qp.selected = static_cast<u8>(std::clamp(g_pick.picked, 0, n - 1));
+  copy_to_array(qp.title, app::tr(kEquipKinds[static_cast<usize>(kind)].plural));
+  const i32 worn = worn_choice(kind);
+  for (i32 i = 0; i < n; ++i) {
+    const i32 c = order[static_cast<usize>(i)];
+    const EquipChoice& ch = choice_at(kind, c);
+    qp.pics[static_cast<usize>(i)] = ch.pic;
+    copy_to_array(qp.names[static_cast<usize>(i)], game_title(ch.name).view());
+    if (c == worn)
+      qp.worn_plus1 = static_cast<u8>(i + 1);
+    if (!equip_pickable(kind, c))
+      qp.dim = static_cast<u16>(qp.dim | (1u << i));
   }
-  bool prev_space = true;
-  for (usize i = 0; i < game_name.size(); ++i) {
-    char c = game_name[i];
-    if (c == '_') {
-      out.push_back(' ');
-      prev_space = true;
-    } else if (c >= 'A' && c <= 'Z') {
-      if (i > 0 && !prev_space)
-        out.push_back(' ');
-      out.push_back(static_cast<char>(c + ('a' - 'A')));
-      prev_space = false;
-    } else {
-      out.push_back(c);
-      prev_space = (c == ' ');
+  qp.page = static_cast<u8>(kind);
+  qp.pages = static_cast<u8>(kKindCount);
+  // the controls, in the band at the top
+  copy_to_array(qp.hint_pick, app::tr("to equip"));
+  copy_to_array(qp.hint_move, app::tr("to choose"));
+  copy_to_array(qp.hint_leave, app::tr("to leave"));
+  copy_to_array(qp.hint_options, app::tr("options"));
+  const auto plural = [](i32 kd) noexcept { return app::tr(kEquipKinds[static_cast<usize>(kd)].plural); };
+  copy_to_array(qp.hint_up, plural((kind + kKindCount - 1) % kKindCount));
+  copy_to_array(qp.hint_down, plural((kind + 1) % kKindCount));
+}
+
+// The choice with no actor (nothing, or the Kokiri boots): the empty one, or -1.
+i32 box_choice(i32 kind) noexcept {
+  for (i32 c = 0; c < choice_count(kind); ++c)
+    if (*choice_at(kind, c).actor == '\0')
+      return c;
+  return -1;
+}
+
+// The picker's buttons still held when it ends stay hidden from the game till let go: A would make
+// Link act, B would draw his sword away.
+constinit u32 g_hidden_till_up = 0;
+
+// The gz picker's frame, while it shows (the menu closed): d-left/right pick, d-up/down the next
+// gear's row, A equips (the picker stays), B ends it, minus opens its options (the picker back after). The game doesn't see those buttons, nor, once it
+// ends, those still held till let go. The menu opened ends it.
+constexpr u32 kPickOurs = app::btn::DLeft | app::btn::DRight | app::btn::DUp | app::btn::DDown | app::btn::A |
+                          app::btn::B | app::btn::Minus;
+void equip_pick_frame() noexcept {
+  static constinit u32 was = 0;
+  static constinit bool was_open = false;
+  const u32 now = platform::held_with_remote(platform::npad_input());
+  u32 pressed = g_pick.open && was_open ? now & ~was : 0u;  // not the press that opened it
+  // a d-pad direction held: again after 12 frames, then every 3 (as the menu's)
+  constexpr u32 kDirs = app::btn::DLeft | app::btn::DRight | app::btn::DUp | app::btn::DDown;
+  constexpr i32 kRepeatFirst = 12, kRepeatEvery = 3;
+  static constinit i32 held_frames = 0;
+  const u32 dir = now & kDirs;
+  held_frames = dir && (dir == (was & kDirs)) ? held_frames + 1 : 0;
+  if (g_pick.open && was_open && held_frames > kRepeatFirst && (held_frames - kRepeatFirst) % kRepeatEvery == 1)
+    pressed |= dir;
+  was = now;
+  g_hidden_till_up &= now;
+  platform::npad_input().arbitrator().hide_from_all |= g_hidden_till_up;
+  if (g_pick.open && app::menu_system().is_open()) {
+    if (!g_pick_in_options)
+      g_pick.open = false;  // the menu opened over it: it ends
+    was_open = false;        // (back from its options: not the press that closed them)
+    return;
+  }
+  if (g_pick_in_options) {  // back from the options: the button that closed them stays the menu's
+    g_pick_in_options = false;
+    g_hidden_till_up |= kPickOurs & now;
+    platform::npad_input().arbitrator().hide_from_all |= g_hidden_till_up;
+  }
+  was_open = g_pick.open;
+  if (!g_pick.open)
+    return;
+  platform::npad_input().arbitrator().hide_from_all |= kPickOurs;
+  std::array<i32, kPickMax> order{};
+  const i32 n = pick_order(g_pick.kind, order);
+  const i32 choice = order[static_cast<usize>(std::clamp(g_pick.picked, 0, n - 1))];
+  auto end = [&]() noexcept {
+    g_pick.open = was_open = false;
+    g_hidden_till_up |= kPickOurs & now;
+  };
+  if (pressed & app::btn::B) {
+    end();
+  } else if ((pressed & app::btn::Minus) && g_equip_options_page != app::MenuBuilder::kNoPage) {
+    g_pick_in_options = true;  // the menu on the options alone: B or return closes it, back here
+    app::menu_system().open_alone(g_equip_options_page);
+  } else if (pressed & app::btn::A) {
+    if (!equip_pickable(g_pick.kind, choice)) {
+      render::post_notice("not owned (see link > equips: unowned)");
+      return;
     }
+    equip_choice(g_pick.kind, choice);
+    g_pick.picked = 0;  // it's worn now: first, the picker staying open (B leaves)
+  } else if (pressed & app::btn::DLeft) {
+    g_pick.picked = (g_pick.picked + n - 1) % n;
+  } else if (pressed & app::btn::DRight) {
+    g_pick.picked = (g_pick.picked + 1) % n;
+  } else if (pressed & (app::btn::DUp | app::btn::DDown)) {
+    const i32 kind = (g_pick.kind + ((pressed & app::btn::DDown) ? 1 : kKindCount - 1)) % kKindCount;
+    g_pick.open = false;
+    open_equip_pick(kind);
   }
 }
 
-// link > equips: what Link wears in each slot, as "slot      item".
-void build_equips(app::MenuBuilder& eq) noexcept {
-  struct Slot {
-    std::string_view name;
-    u32 field;
-  };
-  static constexpr std::array<Slot, 6> kSlots = {{
-      {"sword", GD_STR_SWORD},
-      {"shield", GD_STR_SHIELD},
-      {"tunic", GD_STR_TUNIC},
-      {"boots", GD_STR_BOOTS},
-      {"arrow", GD_STR_ARROW},
-      {"ocarina", GD_STR_OCARINA},
-  }};
-  for (const Slot& s : kSlots) {
-    const Slot* sp = &s;
-    eq.dynamic_value("", [sp](StringSink& out) noexcept {
-      out.cat(sp->name);
-      for (usize n = sp->name.size(); n < 9; ++n)
-        out.push_back(' ');
-      out.push_back(' ');
-      const auto gd = game::active_gamedata();
-      const auto worn = gd.has_value() ? gd->get_str(sp->field) : std::nullopt;
-      format_worn_name(worn.has_value() ? worn->view() : std::string_view(), out);
-    });
-  }
-  eq.back("return");
+// The picker's options (minus): what a pick that isn't owned does, per kind.
+void build_equip_options(app::MenuBuilder& eq) noexcept {
+  eq.setting_choice("swords", g_unowned[kKindSword], kUnownedNames)
+      .hint("a sword picked that isn't owned: given and equipped, equipped only, or can't be picked")
+      .setting_choice("shields", g_unowned[kKindShield], kUnownedNames)
+      .hint("a shield picked that isn't owned: given and equipped, equipped only, or can't be picked")
+      .setting_choice("tunics", g_unowned[kKindTunic], kUnownedNames)
+      .hint("a tunic picked that isn't owned: given and equipped, equipped only, or can't be picked")
+      .setting_choice("boots", g_unowned[kKindBoots], kUnownedNames)
+      .hint("boots picked that aren't owned: given and equipped, equipped only, or can't be picked")
+      .setting_choice("masks and lens", g_unowned[kKindHead], kUnownedNames)
+      .hint("a mask or the lens picked that isn't owned: given and equipped, equipped only, or can't be picked")
+      .back("return");
 }
 
 // link > status: health, heart containers and rupees (the age row is the age feature's).
@@ -1491,7 +1780,11 @@ void build_status(app::MenuBuilder& m) noexcept {
 // link: its pages, then what can only be read, under return after a blank line.
 void build_link(app::MenuBuilder& link) noexcept {
   link.submenu("status", build_status);
-  link.submenu("equips", build_equips);
+  link.action("equips", []() noexcept { open_equip_pick(g_last_kind); })
+      .hint("L: Link's gear, picked over the game (minus there: what a pick not owned does; also {equips})");
+  g_equip_options_page = app::menu_system().create_page("equips: not owned").value_or(app::MenuBuilder::kNoPage);
+  if (g_equip_options_page != app::MenuBuilder::kNoPage)
+    app::menu_system().rebuild_page(g_equip_options_page, build_equip_options);
   link.action("reset jump height", act_reset_js_height)
       .hint("L: set the threshold to maximum once (also {reset_jump})")
       .back("return")
@@ -1513,6 +1806,25 @@ constinit InventoryFeature g_inventory{};
 
 void InventoryFeature::on_frame(bool /*menu_open*/) noexcept {
   pouch_frame();
+  // its bind (settings > rebind commands): the picker over the game, as link > equips; again closes it
+  if (app::binds().triggered(app::Command::Equips)) {
+    if (g_pick.open)
+      g_pick.open = false;
+    else
+      open_equip_pick(g_last_kind);
+  }
+  equip_pick_frame();
+}
+
+void InventoryFeature::on_ui_frame(render::UiFrame& ui) noexcept { equip_pick_ui_frame(ui); }
+
+void InventoryFeature::on_settings(app::SettingsVisitor& v) noexcept {
+  v.visit("unowned_swords", g_unowned[kKindSword], kUnownedGive, kUnownedLocked);
+  v.visit("unowned_shields", g_unowned[kKindShield], kUnownedGive, kUnownedLocked);
+  v.visit("unowned_tunics", g_unowned[kKindTunic], kUnownedGive, kUnownedLocked);
+  v.visit("unowned_boots", g_unowned[kKindBoots], kUnownedGive, kUnownedLocked);
+  v.visit("unowned_masks", g_unowned[kKindHead], kUnownedGive, kUnownedLocked);
+  v.visit("equips_last", g_last_kind, 0, kKindCount - 1);
 }
 
 void InventoryFeature::on_menu(app::MenuBuilder& root) noexcept {

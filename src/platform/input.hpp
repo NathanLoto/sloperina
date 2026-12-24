@@ -33,6 +33,8 @@ struct StickOverride {
 //   2. force_active (frame-advance input buffering) -> ORs buttons & overrides active sticks.
 //   3. hide_from_game (context-masked binds, e.g. L while levitating) -> clears masked bits.
 //   4. remote_active (remote script / automated test injection) -> applied AFTER hide_from_game.
+//   4b. hide_from_all (buttons a feature takes over, such as its wheel's) -> clears masked bits, a
+//      remote script's too, so a script pressing them does as the pad does.
 //   5. test_buttons (a feature's own presses, such as the cucco test's) -> ORed after remote.
 //   6. title_buttons -> ORed last (allows backing out of game menus while blocked).
 struct InputArbitrator {
@@ -40,6 +42,7 @@ struct InputArbitrator {
   bool hold_game = false;
   bool freecam_game = false;
   u32 hide_from_game = 0;
+  u32 hide_from_all = 0;
 
   bool force_active = false;
   u32 force_buttons = 0;
@@ -53,7 +56,7 @@ struct InputArbitrator {
   u32 title_buttons = 0;
 
   constexpr bool any_active() const noexcept {
-    return block_game || hold_game || freecam_game || hide_from_game != 0 || force_active ||
+    return block_game || hold_game || freecam_game || hide_from_game != 0 || hide_from_all != 0 || force_active ||
            remote_active || test_buttons != 0 || title_buttons != 0;
   }
 
@@ -103,6 +106,7 @@ inline void filter_npad_states(const InputArbitrator& arb, void* states, int cou
     st->buttons &= ~static_cast<u64>(arb.hide_from_game);
     if (arb.remote_active)
       apply_overlay(*st, arb.remote_buttons, arb.remote_sticks);
+    st->buttons &= ~static_cast<u64>(arb.hide_from_all);
     st->buttons |= arb.test_buttons | arb.title_buttons;
   }
 }
