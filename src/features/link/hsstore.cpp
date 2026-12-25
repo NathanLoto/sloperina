@@ -290,6 +290,8 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
   if (!rec)
     return;
   const int previous = w.have();
+  const auto previous_contact = w.storage.contact;
+  const auto previous_hookable = w.storage.hookable;
   w.rec = rec;
   const auto& env = game::active_env();
   if (w.load && (w.load->rec != rec || w.load->link != game::link_actor() ||
@@ -354,7 +356,8 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
                              (w.shot_states & 8u) ? "direct pull" : "inconclusive");
       }
       history = w.shot_states == 1;
-      platform::log_printf("hs storage: %s shot (%s%s): %d frames, hook states%s%s%s%s", name,
+      if (diagnostic_logging)
+        platform::log_printf("hs storage: %s shot (%s%s): %d frames, hook states%s%s%s%s", name,
                            w.shot_used ? "used storage" : "fresh", w.shot_forced ? ", hit" : "", w.shot_frames,
                            (w.shot_states & 1u) ? " 0" : "", (w.shot_states & 4u) ? " 2 (flew)" : "",
                            (w.shot_states & 8u) ? " 3 (pulled)" : "", (w.shot_states & 16u) ? " 4 (came back)" : "");
@@ -378,7 +381,7 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
   }
   w.storage = (active || state != 0) ? game::HookshotStorage{}
       : game::read_hookshot_storage(env, rec, history, false, storage_continuity(i));
-  if (show_status && w.storage.contact.value_or(false) && w.storage.pos) {
+  if (diagnostic_logging && show_status && w.storage.contact.value_or(false) && w.storage.pos) {
     if (!w.traced_contact || (*w.traced_contact - *w.storage.pos).len_sq() > 0.01f) {
       const Vec3 p = *w.storage.pos;
       platform::log_printf("HSS live: BEGIN %s at %.3f %.3f %.3f", name,
@@ -400,6 +403,14 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
     } else {
       platform::log_printf("hs storage: %s off (%s)", name, active ? "a shot used it" : "cleared");
     }
+  }
+  // Record only contact transitions, not a stream of stationary samples.
+  if (current == 1 && (previous != 1 || previous_contact != w.storage.contact ||
+                       previous_hookable != w.storage.hookable)) {
+    const char* contact = !w.storage.contact ? "unknown" :
+        !*w.storage.contact ? "no" : !w.storage.hookable ? "unknown" :
+        *w.storage.hookable ? "hookable" : "clank";
+    platform::log_printf("HSS contact: %s %s", name, contact);
   }
   w.last_active = active;
 }
@@ -460,7 +471,7 @@ void HsStoreFeature::update_retained_storage() noexcept {
 // only, never evidence used by the HUD or storage manipulation.
 void HsStoreFeature::trace_storage_transition() noexcept {
   const auto& env=game::active_env();
-  if (!show_status || !env || !env.build->hs_vt_bullet) {
+  if (!diagnostic_logging || !show_status || !env || !env.build->hs_vt_bullet) {
     transition_trace_={};
     return;
   }
@@ -549,6 +560,7 @@ void HsStoreFeature::hook_track_frame() noexcept {
 
 void HsStoreFeature::trace_aim_frame(const AimFrame& f, const char* phase,
                                         std::optional<usize> only, bool pre_release) noexcept {
+  if (!diagnostic_logging) return;
   platform::log_printf("HSS aim: BEGIN %s sampleFrame=%u hand=%d zr=%d action=%d weapon=%d lock=%d",
                        phase, unsigned(f.frame), f.link_state.hand, f.link_state.zr,
                        f.link_state.action, f.link_state.weapon, f.link_state.lock);
@@ -757,7 +769,7 @@ void HsStoreFeature::aim_probe_frame(bool menu_open) noexcept {
           track_[i].have()==0 && have()!=1 &&
           pre->weapon==HssAimWeapon::Hookshot) ? pre->estimate : std::nullopt;
       trace_aim_frame(*pre, "PRE-RELEASE", i, true);
-      if (aim_released_estimate_[i])
+      if (diagnostic_logging && aim_released_estimate_[i])
         platform::log_printf("HSS aim: comparison mode=%s releasedAfter=%u",
             force_==Force::Hit?"forced":"manual",unsigned(now.frame-pre->frame));
       aim_last_held_.reset();
@@ -852,18 +864,19 @@ void HsStoreFeature::aim_probe_frame(bool menu_open) noexcept {
   // Trace after assigning now.prediction so IDLE logs reflect the HUD.
   // Once every 30 aiming frames, plus exact shot edges. Keep both
   // weapon snapshots for tracking and ownership diagnostics.
-  if (aim_intent && (!aim_previous_ || !aim_previous_->aiming || bound!=aim_previous_->native_bound || aim_ticks_%60u==0)) {
+  if (diagnostic_logging && aim_intent && (!aim_previous_ || !aim_previous_->aiming || bound!=aim_previous_->native_bound || aim_ticks_%60u==0)) {
     platform::log_printf("HSS aim startup: frame=%u hook=%u longshot=%u hookStock=%d longStock=%d aimWeapon=%u nativeAvailable=%u nativeBound=%u feet=%u camera=%u boneL=%u estimate=%u",
       unsigned(now.frame),unsigned(hook_presence),unsigned(long_presence),
       int(hook_stock),int(long_stock),unsigned(now.weapon),unsigned(available),unsigned(bound),
       unsigned(now.feet.has_value()),unsigned(now.camera.has_value()),unsigned(now.weapon_l.has_value()),
       unsigned(now.estimate.has_value()));
   }
-  if (aim_intent && (aim_ticks_++ % 30u == 0)) {
+  const bool idle_trace = aim_intent && (aim_ticks_++ % 30u == 0);
+  if (diagnostic_logging && idle_trace) {
     trace_aim_frame(now, "IDLE");
     game::trace_link_aim_queries(env, !aim_inventory_);
     aim_inventory_ = true;
-  } else if (edge) {
+  } else if (diagnostic_logging && edge) {
     game::trace_link_aim_queries(env, !aim_inventory_);
     aim_inventory_ = true;
   }
@@ -897,13 +910,15 @@ void HsStoreFeature::aim_probe_after_frame() noexcept {
     const char* name = game::kHookshotWeapons[i].name;
     if (storage.state == game::HookshotStorage::Held && storage.pos) {
       const Vec3 p = *storage.pos;
-      platform::log_printf("HSS aim: STORED %s %.4f %.4f %.4f contact=%d hookable=%d",
+      if (diagnostic_logging)
+        platform::log_printf("HSS aim: STORED %s %.4f %.4f %.4f contact=%d hookable=%d",
                            name, double(p.x), double(p.y), double(p.z),
                            storage.contact ? int(*storage.contact) : -1,
                            storage.hookable ? int(*storage.hookable) : -1);
       if (estimate && !track_[i].shot_used) {
         const Vec3 delta = p - *estimate;
-        platform::log_printf(track_[i].shot_forced?
+        if (diagnostic_logging)
+          platform::log_printf(track_[i].shot_forced?
             "HSS aim: ESTIMATE ERROR %s delta %.5f %.5f %.5f distance=%.5f":
             "HSS aim: MANUAL ESTIMATE ERROR %s delta %.5f %.5f %.5f distance=%.5f",
                              name, double(delta.x), double(delta.y), double(delta.z), double(delta.length()));
@@ -915,7 +930,7 @@ void HsStoreFeature::aim_probe_after_frame() noexcept {
           // frame, including empty sets and repeated shots at one position.
           // Read-only: leave normal w.storage and all HUD state unchanged.
           if (const uptr rec=weapon_record(game::kHookshotWeapons[i].key);
-              rec && rec==track_[i].rec) {
+              diagnostic_logging && rec && rec==track_[i].rec) {
             (void)game::read_hookshot_storage(game::active_env(),rec,true,true);
           }
 #endif
@@ -924,7 +939,7 @@ void HsStoreFeature::aim_probe_after_frame() noexcept {
             p,geom.radius,geom.length,aim_previous_->frame,true});
         }
       }
-    } else {
+    } else if (diagnostic_logging) {
       platform::log_printf("HSS aim: SHOT-END %s no confirmed storage state=%u", name,
                            unsigned(storage.state));
     }
@@ -932,6 +947,7 @@ void HsStoreFeature::aim_probe_after_frame() noexcept {
 }
 
 void HsStoreFeature::on_frame(bool menu_open) noexcept {
+  game::hss_native_set_diagnostic_logging(diagnostic_logging);
   // Sample the native state before any Force HSS hit or synthetic load write.
   aim_probe_frame(menu_open);
 
@@ -1203,6 +1219,12 @@ void HsStoreFeature::on_menu(app::MenuBuilder& root) noexcept {
         sub.setting_toggle("show confidence", show_aim_confidence)
             .indent(2).hint("show the prediction's internal confidence; checks are not a probability.");
       }
+      sub.check("HSS diagnostic logging", [this]() noexcept { return diagnostic_logging; },
+                [this](bool on) noexcept {
+                  diagnostic_logging = on;
+                  platform::log_printf("HSS diagnostic logging: %s", on ? "enabled" : "disabled");
+                })
+          .hint("write detailed HSS collision and aim diagnostics to the log; resets on restart.");
       sub.setting_toggle("show hookshot hitbox", show_hookshot_body)
           .hint("cyan: live capsule; green: held storage; amber: predicted capsule. Only verified native shapes.");
       sub.setting_toggle("show hookshot hook", show_overlay)

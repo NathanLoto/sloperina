@@ -9,6 +9,7 @@
 
 #include "app/ui/builder.hpp"
 #include "features/link/hsstore.hpp"
+#include "fakes/fake_log.hpp"
 #include "game/builds.hpp"
 #include "game/env.hpp"
 #include "game/gamedata.hpp"
@@ -561,6 +562,50 @@ void test_bad_sample() {
   tick(f, w, false, 0, true);
   assert(mem.writes == 0 && moves == 0 && game_buttons() == 0);
   expect_hud(f, false);
+}
+
+void test_diagnostic_logging() {
+  setup();
+  HsStoreFeature f;
+  f.show_status = true;
+  f.show_status_coordinates = true;
+  const auto w = weapon(1);
+  const auto toggle = [&]() { return action(f, "HSS diagnostic logging", "scene interaction"); };
+  assert(toggle() && !f.diagnostic_logging);
+
+  static unsigned detail, contact, obtained, consumed;
+  detail = contact = obtained = consumed = 0;
+  test::fake_log().printed = [](std::string_view line) noexcept {
+    if (line.starts_with("HSS transition:") || line.starts_with("HSS live:") ||
+        line.starts_with("HSS aim:")) ++detail;
+    if (line.starts_with("HSS contact: hookshot no")) ++contact;
+    if (line.starts_with("hs storage: hookshot on at")) ++obtained;
+    if (line.starts_with("hs storage: hookshot off")) ++consumed;
+  };
+  tick(f, w, false, 0, true);
+  arm_live(w, kAfter);
+  const auto set = get<uptr>(w.bullet + 0xF0);
+  put<u32>(set + 0xA0, 1);
+  put<u32>(set + 8, 0);
+  tick(f, w, false, 0);
+  expect_hud(f, true, "X: 1.00   Y: 5.00   Z: -9.00", true, false);
+  assert(detail == 0 && contact == 1 && obtained == 1);
+  tick(f, w, false, 0);
+  assert(detail == 0 && contact == 1);
+
+  toggle()->write(true);
+  assert(f.diagnostic_logging);
+  tick(f, w, false, 0);
+  expect_hud(f, true, "X: 1.00   Y: 5.00   Z: -9.00", true, false);
+  assert(detail > 0 && contact == 1);
+
+  toggle()->write(false);
+  assert(!f.diagnostic_logging);
+  const auto previous = detail;
+  tick(f, w, true, 2);
+  assert(!f.storage_held(w.key) && detail == previous && consumed == 1);
+  test::fake_log().printed = nullptr;
+  std::puts("test_hsstore: diagnostic logging is opt-in, preserves storage and logs contact edges");
 }
 
 void test_live_contacts(usize index) {
@@ -1467,6 +1512,7 @@ int main() {
   test_live_detection();
   test_transition_probe();
   test_bad_sample();
+  test_diagnostic_logging();
   test_live_contacts(0);
   test_live_contacts(1);
   test_cancel_window();

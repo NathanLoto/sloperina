@@ -1061,6 +1061,12 @@ int main() {
   set_hit(0x68, u32{0xcd});
   set_frame(0x8ec, i32{1});
   set_frame(0x900, reinterpret_cast<uptr>(hit.data()));
+  // Quiet by default: real observer callbacks still run and remain armed,
+  // but draining their passive samples must not print the raw diagnostics.
+  query(sp, 0x456000);
+  hss_native_watch(env, 0x111000, 0x222000, 3);
+  assert(captured == 0 && raw == 0 && mem.fn[0] && mem.fn[1]);
+  hss_native_set_diagnostic_logging(true);
   query(sp, 0x456000);
   set_collector(0, uptr{0x777000});
   observe(Memory::world); // unrecognized collector
@@ -1086,11 +1092,15 @@ int main() {
   observe(Memory::world);
   hss_native_watch(env, 0x111000, 0x222000, 66);
   assert(captured == 4 && world_all);
+  hss_native_set_diagnostic_logging(false);
+  query(sp, 0xabc000);
+  hss_native_watch(env, 0x111000, 0x222000, 67);
+  assert(captured == 4 && mem.fn[0] && mem.fn[1]);
   hss_native_watch(env, 0, 0, 67);
   assert(!mem.fn[0] && !mem.fn[1]);
   observe(Memory::world); // callback in flight when disabled
   hss_native_watch(env, 0, 0, 68);
   assert(captured == 4);
   test::fake_log().printed = nullptr;
-  std::puts("hss native diagnostic: geometry, world query, filtering, deduplication, bounded queue, disarm passed");
+  std::puts("hss native diagnostic: quiet/verbose observers, geometry, world query, filtering, deduplication, bounded queue, disarm passed");
 }

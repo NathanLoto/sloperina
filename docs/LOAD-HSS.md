@@ -2,7 +2,7 @@
 
 The HSS tools live under **link > actions** and **link > scene interaction**.
 All new tools and optional display settings are off with fresh settings. Display
-choices are saved in `settings.ini`; the two force modes are session-only.
+choices are saved in `settings.ini`; the two force modes and diagnostic logging are session-only.
 
 ## Force Load HSS (1.0.0)
 
@@ -62,6 +62,16 @@ stationary capsule when the predictor has verified geometry. Stored
 geometry can remain visible across scene changes, though a carried position
 does not guarantee the same contact in the new scene. The separate
 **show hookshot hook** marker remains available.
+
+## HSS diagnostic logging
+
+Under **link > scene interaction**, enable **HSS diagnostic logging** only
+when collecting detailed data for debugging or log replay. It is off by
+default and resets on restart. Ordinary logs still include storage and
+contact changes, shot results, synthetic storage writes and initialization
+failures. The toggle controls verbose aim, raw collision, material, overlap,
+transition and confidence traces; it does not change collision queries, the
+predictor, its HUD or hitbox visualization.
 
 ## Build and test
 

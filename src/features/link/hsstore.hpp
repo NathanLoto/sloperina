@@ -123,6 +123,8 @@ class HsStoreFeature final : public app::Feature {
   bool aim_diagnostic = false;
   bool show_aim_coordinates = false;
   bool show_aim_confidence = false;
+  // Session-only: do not persist verbose investigation logs.
+  bool diagnostic_logging = false;
 
  private:
   enum class Force : u8 { Off, Hit, Load };

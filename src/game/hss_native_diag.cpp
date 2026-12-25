@@ -117,6 +117,7 @@ static_assert(std::atomic<u32>::is_always_lock_free);
 std::array<uptr, 2> slots{};
 bool installed = false;
 bool armed = false;
+bool diagnostic_logging = false;
 u32 last_summary = 0;
 u32 suppressed = 0, limited = 0;
 u32 budget_frame = 0, budget_used = 0;
@@ -707,7 +708,8 @@ void validate_worlds(const GameEnv& env, bool enable) noexcept {
   for (usize i = 0; i < resolved.size(); ++i)
     worlds[i].store(resolved[i], std::memory_order_release);
   if (resolved != last_worlds || (enable && !armed)) {
-    platform::log_printf("HSS world: validated entity=%llx sensor=%llx (zero=unavailable)",
+    if (diagnostic_logging)
+      platform::log_printf("HSS world: validated entity=%llx sensor=%llx (zero=unavailable)",
       (unsigned long long)resolved[0], (unsigned long long)resolved[1]);
     for (auto& f : last_world_sample)
       f.store(sampled_frame.load(std::memory_order_relaxed) - 30u, std::memory_order_relaxed);
@@ -837,7 +839,9 @@ void drain(const GameEnv& env) noexcept {
   queue_lock.clear(std::memory_order_release);
   for (usize i = 0; i < n; ++i) {
     const auto& e = local[i];
-    if (e.route != 2 && !should_log(e)) continue;
+    // Passive samples are only for diagnostics. Route 2 also publishes
+    // the result consumed by the predictor, even with logging disabled.
+    if (e.route != 2 && (!diagnostic_logging || !should_log(e))) continue;
     if (!e.route) {
       platform::log_printf("HSS native: geometry weapon=%s armedFrame=%u target=%llx shape=%llx shapeData=%llx counts=%d/%d copied=%u/%u",
         e.weapon ? "hookshot" : "longshot", unsigned(e.frame), (unsigned long long)e.target,
@@ -866,7 +870,7 @@ void drain(const GameEnv& env) noexcept {
             unsigned(h.keys[0]), unsigned(h.keys[1]));
         }
     } else if (e.route == 2) {
-      if (e.ordered_shadow) {
+      if (diagnostic_logging && e.ordered_shadow) {
         const auto& r=*e.ordered_shadow;
         platform::log_printf("HSS ordered %s: requestFrame=%u executedFrame=%u bullet=%llx status=%u gate=%u selected=%u body=%llx key=%08x materialKnown=%u material=%08x result=%s",
           e.status_count?"shadow":"aim",unsigned(e.caller),unsigned(e.frame),(unsigned long long)e.bullet,unsigned(r.status),unsigned(r.gate),
@@ -888,7 +892,8 @@ void drain(const GameEnv& env) noexcept {
         }
         }
       }
-      platform::log_printf("HSS overlap: PRIVATE phase=%s world=%u requestFrame=%u executedFrame=%u center %.6f %.6f %.6f radius=%.6f length=%.6f margin=%.3f filterMode=%u status=%u count=%d filterWords=%08x/%08x/%08x (3=complete; diagnostic only)",
+      if (diagnostic_logging)
+        platform::log_printf("HSS overlap: PRIVATE phase=%s world=%u requestFrame=%u executedFrame=%u center %.6f %.6f %.6f radius=%.6f length=%.6f margin=%.3f filterMode=%u status=%u count=%d filterWords=%08x/%08x/%08x (3=complete; diagnostic only)",
         e.status_count ? "ACTUAL" : "AIM", unsigned(e.weapon), unsigned(e.caller), unsigned(e.frame),
         double(e.start[0]),double(e.start[1]),double(e.start[2]),
         double(e.end[0]),double(e.end[1]),double(e.end[2]),unsigned(e.world_query[5]),unsigned(e.mode),int(e.counts[0]),
@@ -903,9 +908,10 @@ void drain(const GameEnv& env) noexcept {
           if (owner.self) ++self;
           else if (owner.known) ++other;
           else ++unresolved;
-          const auto name=owner.actor?env.read_cstr<48>(env.read_ptr(owner.actor+off::kActorName)):std::nullopt;
+          const auto name=diagnostic_logging && owner.actor?env.read_cstr<48>(env.read_ptr(owner.actor+off::kActorName)):std::nullopt;
           const auto label=name?name->view():std::string_view{};
-          platform::log_printf("HSS all: hit i=%u body=%08x owner=%s actor=%.*s key=%08x dist=%.6f pos %.5f %.5f %.5f",
+          if (diagnostic_logging)
+            platform::log_printf("HSS all: hit i=%u body=%08x owner=%s actor=%.*s key=%08x dist=%.6f pos %.5f %.5f %.5f",
             unsigned(j),unsigned(id),owner.kind,int(label.size()),label.empty()?"":label.data(),
             unsigned(load_le<u32>(p+0x68)),load_le<f64>(p+0x28),
             load_le<f64>(p+0x10),load_le<f64>(p+0x18),load_le<f64>(p+0x20));
@@ -913,19 +919,22 @@ void drain(const GameEnv& env) noexcept {
           const bool agree=(owner.self && mat.kind==HssHitKind::Self) ||
             (owner.known && !owner.self && mat.kind==HssHitKind::Other);
           identities_agree &= agree;
-          platform::log_printf("HSS material: i=%u key=%08x lockedKind=%u wrapperType=%08x decoded=%u words=%08x/%08x/%08x/%08x agree=%u",
+          if (diagnostic_logging)
+            platform::log_printf("HSS material: i=%u key=%08x lockedKind=%u wrapperType=%08x decoded=%u words=%08x/%08x/%08x/%08x agree=%u",
             unsigned(j),unsigned(load_le<u32>(p+0x68)),unsigned(mat.kind),
             unsigned(e.wrapper_types[j]),unsigned(mat.flags.has_value()),
             unsigned(e.material_words[j][0]),unsigned(e.material_words[j][1]),
             unsigned(e.material_words[j][2]),unsigned(e.material_words[j][3]),
             unsigned(agree));
         }
-        platform::log_printf("HSS all: SUMMARY phase=%s requestFrame=%u total=%u self=%u other=%u unresolved=%u truncated=%u",
+        if (diagnostic_logging)
+          platform::log_printf("HSS all: SUMMARY phase=%s requestFrame=%u total=%u self=%u other=%u unresolved=%u truncated=%u",
           e.status_count?"ACTUAL":"AIM",unsigned(e.caller),unsigned(e.all_count),unsigned(self),
           unsigned(other),unsigned(unresolved),unsigned(e.all_truncated));
         const auto nominal=hss_classify_materials(std::span<const HssMaterialHit>{e.materials.data(),e.all_count},e.all_truncated || !identities_agree);
         const auto pred=hss_guard_miss(nominal,e.miss_guard,e.status_count!=0);
-        platform::log_printf("HSS material: SUMMARY phase=%s requestFrame=%u result=%s nominal=%s missGuard=%u guardCount=%u",
+        if (diagnostic_logging)
+          platform::log_printf("HSS material: SUMMARY phase=%s requestFrame=%u result=%s nominal=%s missGuard=%u guardCount=%u",
           e.status_count?"ACTUAL":"AIM",unsigned(e.caller),hss_aim_contact_name(pred),
           hss_aim_contact_name(nominal),unsigned(e.miss_guard),unsigned(e.guard_count));
         if (!e.status_count && e.bullet==watched_bullet.load(std::memory_order_acquire) &&
@@ -936,17 +945,18 @@ void drain(const GameEnv& env) noexcept {
           const bool fresh=e.stability_generation==stability_generation.load(std::memory_order_acquire);
           const auto display=fresh?e.aim_stability.display(guarded):guarded;
           const u8 boundary=fresh?e.aim_stability.boundary_mask(guarded):0;
-          platform::log_printf("HSS aim ordered HUD: requestFrame=%u result=%s legacy=%s guard=%u center %.6f %.6f %.6f lead=%.5f interval=%u",
+          if (diagnostic_logging)
+            platform::log_printf("HSS aim ordered HUD: requestFrame=%u result=%s legacy=%s guard=%u center %.6f %.6f %.6f lead=%.5f interval=%u",
               unsigned(e.caller),hss_aim_contact_name(display),hss_aim_contact_name(pred),
               unsigned(e.miss_guard),double(e.start[0]),double(e.start[1]),double(e.start[2]),
               double(e.aim_lead),unsigned(hss_aim_interval(e.aim_cadence)));
-          if (e.aim_stability.tested) {
+          if (diagnostic_logging && e.aim_stability.tested) {
             const auto& samples=e.aim_stability;
             platform::log_printf("HSS aim stability: requestFrame=%u guarded=%s tested=%u matching=%u miss=%u clank=%u success=%u unknown=%u",
               unsigned(e.caller),hss_aim_contact_name(guarded),unsigned(samples.tested),unsigned(samples.matching),
               unsigned(samples.miss),unsigned(samples.clank),unsigned(samples.hookable),unsigned(samples.unknown));
           }
-          if (e.ordered_shadow) {
+          if (diagnostic_logging && e.ordered_shadow) {
             const auto& r=*e.ordered_shadow;
             platform::log_printf("HSS aim confidence: requestFrame=%u budget=%.5f hookDepth=%.5f clankDepth=%.5f mixed=%u unresolved=%u",
                 unsigned(e.caller),double(e.aim_uncertainty),double(r.hookable_depth),
@@ -964,7 +974,7 @@ void drain(const GameEnv& env) noexcept {
             {e.start[0],e.start[1],e.start[2]},display,e.stability_generation,boundary,e.aim_lead};
         }
 
-      } else if (e.copied[0]) {
+      } else if (diagnostic_logging && e.copied[0]) {
         const auto& h=e.hits[0][0];
         platform::log_printf("HSS overlap: HIT pos %.6f %.6f %.6f distance=%.6f normal %.6f %.6f %.6f keys=%08x/%08x bodyWord=%08x bodyFlags=%08x",
           as_double(h.pos_distance[0]),as_double(h.pos_distance[1]),as_double(h.pos_distance[2]),as_double(h.pos_distance[3]),
@@ -1046,7 +1056,7 @@ void init_hss_native_diag(const GameEnv& env) noexcept {
   platform::log_printf("HSS material: native lookup %s (experimental)",material_ok?"verified":"unavailable");
   platform::log_printf("HSS overlap: private constructor/collector %s (opt-in only)", overlap_ok ? "verified" : "unavailable");
 #if defined(HSS_ORDERED_AIM) && defined(__aarch64__)
-  platform::log_printf("HSS ordered aim: TEST ENABLED (refined release pose; adaptive 6/3/1-frame cadence; configurable HUD)");
+  platform::log_printf("HSS ordered aim: native predictor %s", material_ok ? "ready" : "unavailable");
 #elif defined(HSS_ORDERED_SHADOW) && defined(__aarch64__)
   platform::log_printf("HSS ordered shadow: TEST ENABLED (target resolution; actual point only; min stack=%u; no HUD change)", unsigned(kHssStackReserve));
 #else
@@ -1055,9 +1065,20 @@ void init_hss_native_diag(const GameEnv& env) noexcept {
   platform::log_printf("HSS native: geometry and world closest-points result observers ready (inactive until HSS predictor)");
 }
 
+void hss_native_set_diagnostic_logging(bool enabled) noexcept {
+  diagnostic_logging = enabled;
+}
+
 void hss_native_watch(const GameEnv& env, uptr longshot_set, uptr hookshot_set, u32 frame, uptr hookshot_bullet, uptr hookshot_body, uptr hookshot_actor, uptr link) noexcept {
   if (!installed || !env) return;
   drain(env);
+#if (defined(HSS_ORDERED_SHADOW) || defined(HSS_ORDERED_AIM)) && defined(__aarch64__)
+  static bool reported_fault=false;
+  if (!reported_fault && ordered_shadow_faulted.load(std::memory_order_acquire)) {
+    reported_fault=true;
+    platform::log_printf("HSS native: ordered collision query faulted; predictor unavailable");
+  }
+#endif
   const bool enable = longshot_set || hookshot_set;
   if (!enable) hss_native_aim_request(std::nullopt);
   const std::array<uptr, 2> sets{longshot_set, hookshot_set};
@@ -1098,29 +1119,34 @@ void hss_native_watch(const GameEnv& env, uptr longshot_set, uptr hookshot_set, 
       return;
     }
     armed = enable;
-    platform::log_printf("HSS native: %s longshot=%llx hookshot=%llx",
+    if (diagnostic_logging)
+      platform::log_printf("HSS native: %s longshot=%llx hookshot=%llx",
       armed ? "armed" : "disarmed", (unsigned long long)longshot_set, (unsigned long long)hookshot_set);
   }
   const auto captures=filter_captures.load(std::memory_order_relaxed);
   if (captures!=last_filter_captures) {
+    const bool first=last_filter_captures==0;
     last_filter_captures=captures;
-    platform::log_printf("HSS filter: verified genuine narrow mode=4 binding count=%u",unsigned(captures));
+    if (diagnostic_logging || first)
+      platform::log_printf("HSS filter: verified genuine narrow mode=4 binding count=%u",unsigned(captures));
   }
   if (armed && frame - last_summary >= 60) {
     last_summary = frame;
-    platform::log_printf("HSS native: totals geometry=%u/%u worldSamples=%u/%u dropped=%u repeated=%u limited=%u (geometry matched/calls; world sampled/calls)",
+    if (diagnostic_logging)
+      platform::log_printf("HSS native: totals geometry=%u/%u worldSamples=%u/%u dropped=%u repeated=%u limited=%u (geometry matched/calls; world sampled/calls)",
       unsigned(matched[0].load()), unsigned(calls[0].load()), unsigned(matched[1].load()),
       unsigned(calls[1].load()), unsigned(dropped.load()), unsigned(suppressed), unsigned(limited));
 #if defined(HSS_ORDERED_AIM)
     if (aim_fresh_stats.frames) {
       const auto& s=aim_fresh_stats;
-      platform::log_printf("HSS aim freshness: frames=%u accepted=%u leadAccepted=%u missing=%u identity=%u spatialRejected=%u leadRejected=%u outcomeUnknown=%u",
+      if (diagnostic_logging)
+        platform::log_printf("HSS aim freshness: frames=%u accepted=%u leadAccepted=%u missing=%u identity=%u spatialRejected=%u leadRejected=%u outcomeUnknown=%u",
           unsigned(s.frames),unsigned(s.accepted),unsigned(s.accepted_lead),unsigned(s.missing),
           unsigned(s.identity),unsigned(s.spatial),unsigned(s.spatial_lead),unsigned(s.unknown));
       aim_fresh_stats={};
     }
 #endif
-    if (overlap_calls.load())
+    if (diagnostic_logging && overlap_calls.load())
       platform::log_printf("HSS overlap: totals calls=%u completed=%u failed=%u hookMode4Calls=%u unboundOrMismatch=%u",
         unsigned(overlap_calls.load()),unsigned(overlap_completed.load()),unsigned(overlap_failed.load()),
         unsigned(filter_calls.load()),unsigned(filter_mismatch.load()));

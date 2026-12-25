@@ -9,6 +9,8 @@ struct GameEnv;
 // 1.0.0 only. Call on the main/frame thread. Observers are dormant until
 // a validated Hookshot or Longshot contact set is watched.
 void init_hss_native_diag(const GameEnv& env) noexcept;
+// Main-thread logging preference only; does not enable/disable native queries.
+void hss_native_set_diagnostic_logging(bool enabled) noexcept;
 void hss_native_watch(const GameEnv& env, uptr longshot_set, uptr hookshot_set, u32 frame, uptr hookshot_bullet = 0, uptr hookshot_body = 0, uptr hookshot_actor = 0, uptr link = 0) noexcept;
 
 // Main thread: copy only the proposed center and dimensions, never a live shape pointer.
