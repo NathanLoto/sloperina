@@ -314,13 +314,13 @@ f32 text_icon_mid(FontFace face, i32 px_h) noexcept {
 
 }  // namespace
 
-// One glyph (with its shadow) at the pen x, its baseline at `baseline`: pixel-aligned, as the glyph
+// One glyph at the pen x, its baseline at `baseline`: pixel-aligned, as the glyph
 // was rasterised. Returns its advance in 1/64 pixel (0 when it has no glyph).
-i32 push_glyph(FontFace face, u32 cp, i32 px_h, f32 x, f32 baseline, GpuColor c) noexcept {
+i32 push_glyph(FontFace face, u32 cp, i32 px_h, f32 x, f32 baseline, GpuColor c, GlyphShadow shadow) noexcept {
   const auto* rg = game_font_glyph(face, cp, px_h);
   if (!rg)
     return 0;
-  if (const auto* ae = get_atlas_glyph(*rg))
+  if (const auto* ae = shadow == GlyphShadow::Off ? get_atlas_glyph_plain(*rg) : get_atlas_glyph(*rg))
     push_atlas_entry(ae, static_cast<f32>(static_cast<i32>(x + 0.5f) + rg->xoff), baseline + static_cast<f32>(rg->yoff),
                      static_cast<f32>(ae->w), static_cast<f32>(ae->h), c);
   return rg->advance64;
@@ -328,7 +328,8 @@ i32 push_glyph(FontFace face, u32 cp, i32 px_h, f32 x, f32 baseline, GpuColor c)
 
 // `text` at x with its baseline at `baseline`: one face (a character it lacks as
 // the regular '?'), kerned, the pen in 1/64 pixel. Returns its width.
-f32 push_run(f32 x, f32 baseline, std::string_view text, FontFace face, i32 px_h, GpuColor c) noexcept {
+f32 push_run(f32 x, f32 baseline, std::string_view text, FontFace face, i32 px_h, GpuColor c,
+             GlyphShadow shadow) noexcept {
   i32 x64 = 0;
   for (usize i = 0; i < text.size(); ++i) {
     const u32 cp = static_cast<u8>(text[i]);
@@ -338,7 +339,7 @@ f32 push_run(f32 x, f32 baseline, std::string_view text, FontFace face, i32 px_h
       f = FontFace::Regular;
       shown = '?';
     }
-    x64 += push_glyph(f, shown, px_h, x + static_cast<f32>(x64) / 64.0f, baseline, c);
+    x64 += push_glyph(f, shown, px_h, x + static_cast<f32>(x64) / 64.0f, baseline, c, shadow);
     if (i + 1 < text.size())
       x64 += game_font_kern64(face, cp, static_cast<u8>(text[i + 1]), px_h);
   }

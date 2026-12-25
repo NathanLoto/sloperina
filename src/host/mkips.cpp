@@ -123,6 +123,58 @@ usize build_trail_stub(const BuildOffsets& build, u32 at, std::span<u32> code) n
   return n;
 }
 
+// Preserve argument/scratch registers, NZCV and SIMD registers at both sites.
+// The observer never runs the native function itself; the displaced instruction
+// executes exactly once after restoring the original register and stack state.
+usize build_hss_native_stub(u32 at, usize route, std::span<u32> code) noexcept {
+  const u32 slot = kHssNativeSlots[route], site = kHssNativeSites[route];
+  usize n = 0;
+  code[n++] = kStpX16X17Pre;
+  code[n] = insn_adrp(kX16, at + 4u * static_cast<u32>(n), slot);
+  ++n;
+  code[n++] = insn_ldr_x(kX16, kX16, slot & 0xFFFu);
+  const usize cbz = n++;
+  code[n++] = insn_sub_sp(kTrailFrame);
+  for (int r = 0; r < 16; r += 2)
+    code[n++] = insn_pair(Mem::Store, false, r, r + 1, static_cast<u32>(8 * r));
+  code[n++] = insn_pair(Mem::Store, false, 18, 30, 0x80);
+  code[n++] = kMrsX17Nzcv;
+  code[n++] = insn_mem_x_sp(Mem::Store, kX17, 0x90);
+  for (int r = 0; r < 32; r += 2)
+    code[n++] = insn_pair(Mem::Store, true, r, r + 1, static_cast<u32>(0xA0 + 16 * r));
+  if (route == 0) {
+    // Observe the completed shape query before either collector is cleaned
+    // up. The route-0 native frame is still at original SP; x25 is the
+    // candidate target body and saved narrow input is at [SP+0x90].
+    code[n++] = 0x910003E0u | ((kTrailFrame + 0x10u) << 10); // add x0,sp,#0x2b0
+    code[n++] = 0xAA1903E1u;  // mov x1,x25
+  } else {
+    // The native wrapper has returned from getClosestPoints, still owns
+    // the world lock and collector. Its original frame, x24 and x21
+    // are the source of query/transform, world and collector respectively.
+    code[n++] = 0x910003E0u | ((kTrailFrame + 0x10u) << 10);
+    code[n++] = 0xAA1803E1u;  // mov x1,x24
+    code[n++] = 0xAA1503E2u;  // mov x2,x21
+  }
+  code[n++] = kBlrX16;
+  code[n++] = insn_mem_x_sp(Mem::Load, kX17, 0x90);
+  code[n++] = kMsrNzcvX17;
+  for (int r = 0; r < 32; r += 2)
+    code[n++] = insn_pair(Mem::Load, true, r, r + 1, static_cast<u32>(0xA0 + 16 * r));
+  code[n++] = insn_pair(Mem::Load, false, 18, 30, 0x80);
+  for (int r = 0; r < 16; r += 2)
+    code[n++] = insn_pair(Mem::Load, false, r, r + 1, static_cast<u32>(8 * r));
+  code[n++] = insn_add_sp(kTrailFrame);
+  const usize skip = n;
+  code[n++] = kLdpX16X17Post;
+  code[n++] = kHssNativeOriginalInsn[route];
+  code[n] = insn_b(at + 4u * static_cast<u32>(n), site + 4u);
+  ++n;
+  code[cbz] = insn_cbz_x(kX16, at + 4u * static_cast<u32>(cbz),
+                       at + 4u * static_cast<u32>(skip));
+  return n;
+}
+
 struct FileCloser {
   void operator()(FILE* f) const noexcept {
     if (f)
@@ -194,6 +246,19 @@ const char* layout_problem(const BuildOffsets& b) {
     if (trail_at(b) < no_void_at(b) + kNoVoidInsns * 4u ||
         trail_at(b) + 4u * static_cast<u32>(n) > b.cave_end || (b.trail_slot & 7u) || !b.trail_slot)
       return "no room for the trail stub, or no trail slot,";
+  }
+  if (b.revision == kHssNativeRevision) {
+    std::array<u32, 80> code{};
+    const u32 trail_end = trail_at(b) + 4u * static_cast<u32>(build_trail_stub(b, trail_at(b), code));
+    u32 end = trail_end;
+    for (usize i = 0; i < 2; ++i) {
+      const u32 at = b.cave_start + kHssNativeOffsets[i];
+      if (at < end || (kHssNativeSlots[i] & 7u) || kHssNativeSlots[i] <= b.trail_slot)
+        return "HSS observer overlaps an existing stub or slot";
+      end = at + 4u * static_cast<u32>(build_hss_native_stub(at, i, code));
+      if (end > b.cave_end)
+        return "no room for HSS observer";
+    }
   }
   return nullptr;
 }
@@ -298,6 +363,19 @@ bool write_trail(FILE* f, const BuildOffsets& b) {
   return write_insns(f, a, std::span(code).first(n)) && write_branch(f, b.trail_site, a);
 }
 
+bool write_hss_native(FILE* f, const BuildOffsets& b) {
+  if (b.revision != kHssNativeRevision)
+    return true;
+  for (usize i = 0; i < 2; ++i) {
+    const u32 at = b.cave_start + kHssNativeOffsets[i];
+    std::array<u32, 80> code{};
+    const usize n = build_hss_native_stub(at, i, code);
+    if (!write_insns(f, at, std::span(code).first(n)) || !write_branch(f, kHssNativeSites[i], at))
+      return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -324,7 +402,7 @@ int main(int argc, char** argv) {
   }
   FILE* f = file.get();
   const bool ok = std::fwrite("IPS32", 1, 5, f) == 5 && write_hook(f, *build) &&
-                  write_locks(f, *build) && write_no_void(f, *build) && write_trail(f, *build) &&
+                  write_locks(f, *build) && write_no_void(f, *build) && write_trail(f, *build) && write_hss_native(f, *build) &&
                   std::fwrite("EEOF", 1, 4, f) == 4;
   if (std::fclose(file.release()) != 0 || !ok) {
     std::perror(argv[1]);

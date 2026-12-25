@@ -19,6 +19,16 @@ constinit TripleBuffer<UiFrame> g_ui_frame{};
 
 TripleBuffer<UiFrame>& ui_frame_channel() noexcept { return g_ui_frame; }
 
+void HssFrame::set_aim_details(bool show_coords,f32 x,f32 y,f32 z,std::string_view confidence) noexcept {
+  aim_coords={};
+  aim_confidence={};
+  if (aim.empty()) return;
+  if (show_coords)
+    std::snprintf(aim_coords.data(),aim_coords.size(),"Aim X: %.2f   Y: %.2f   Z: %.2f",
+                  double(x),double(y),double(z));
+  aim_confidence=confidence;
+}
+
 void TextPanel::clear() noexcept {
   visible = is_menu = edit_alone = has_any_hint = false;
   title_rows = hint_rows = 0;

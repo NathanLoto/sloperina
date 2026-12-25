@@ -451,11 +451,9 @@ bool emit_ui_quads(const UiFrame& frame, const Overlay3DList& ov, i32 tex_w,
                    i32 tex_h) noexcept {
   const bool has_3d = ov.has_camera && (!ov.lines.empty() || !ov.tris.empty() ||
                                         !ov.bars.empty() || !ov.labels.empty());
-  const bool has_ui = frame.menu.visible || frame.watches.visible ||
-                      frame.input_display.visible || frame.guide.visible ||
-                      frame.log_notices.count > 0 || frame.splash.visible ||
-                      frame.pause_icon.visible || frame.quick_pick.visible ||
-                      gpu::guide_fading();
+  const bool panels = frame.has_panels();
+  const bool has_ui = panels || frame.pause_icon.visible ||
+                      frame.quick_pick.visible || gpu::guide_fading();
   const f32 fp_px = gpu::compute_fp_px(frame.scale_units, tex_h);
   set_menu_rows_fit(gpu::menu_rows_for(tex_h, fp_px, frame.menu.menu_position));  // the menu's rows, for the game thread
   if (!has_3d)
@@ -468,9 +466,6 @@ bool emit_ui_quads(const UiFrame& frame, const Overlay3DList& ov, i32 tex_w,
   begin_frame_depth(ov, tex_w, tex_h);
   const f32 band_op = std::clamp(frame.opacity, 0.0f, 1.0f);
 
-  const bool panels = frame.menu.visible || frame.watches.visible ||
-                      frame.input_display.visible || frame.log_notices.count > 0 ||
-                      frame.splash.visible || frame.guide.visible;
   gpu::emit_overlay3d_gpu(ov, tex_w, tex_h, panels, frame.pause_icon.visible);
   gpu::emit_pause_icon_gpu(frame.pause_icon, tex_w, tex_h);
   const f32 watches_top = gpu::emit_hud_widgets_gpu(frame, tex_w, tex_h, fp_px, band_op);

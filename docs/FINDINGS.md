@@ -1740,6 +1740,54 @@ and **safety flags** watches read it (`game/safety_mgr.cpp`).
   collision on, the physics reports him standing on something (`[[actor+0x270]+0x358]+0x13D0` bit 0) but not
   grounded (bit 2), so items work in the air and a hookshot shot is cancelled on its first frame.
 
+#### HSS tools: live contact, Load HSS, and pre-release prediction (1.0.0)
+
+- **Live detection.** A cleared ready bit or the previous shot's history is not sufficient. The reader in
+  `game/hookshot.cpp` combines the idle record, storage bit, validated Bullet controller, enabled mode 2,
+  suppressed main body and zero linear velocity. The stored point is the controller position, not the old
+  aim target. The controller's current contact set is read with bounded array/linked iteration; incomplete
+  reads are unknown. The older supported game build retains its history check where the native layout
+  is unavailable.
+- **Load HSS without loading a save.** Loading a save shortly after release leaves storage at Link's
+  starting position. The practice tool records that position at the setup shot, taps B only during
+  outward flight, and applies the stored idle state after retraction. The position is written through the
+  validated storage setter with the same weapon/Link/scene identity. The next shot consumes storage
+  without a synthetic B press or hit. No game save is loaded or written. Enabling Force HSS and Force
+  Load HSS is mutually exclusive.
+- **Contact classification.** The 1.0.0 material predicate at `main+0x2FE09D0` tests byte +0xD
+  of a 16-byte material record with mask 0x11, equivalent to word +0xC & 0x1100. The real contact
+  iterator at `main+0x6CE310` skips ineligible entries; the native result builder at
+  `main+0x2FEEA00` chooses the material side. See `game/hss_native_material.hpp`.
+  This is a material predicate, not an unconditional guarantee of a pull: actor-specific paths
+  and moving targets can differ. Nearby static-file tags, isolated raycasts and unordered
+  closest contacts did not reliably identify the selected surface, especially at boundaries.
+- **Native pre-fire query.** The estimated release position comes from the camera aim and both weapon
+  attachment poses, with a bounded empirical correction fitted to earlier forced setups
+  (`game/hss_release_pose.hpp`, `tools/fit_hss_release_pose.py`). It is not the future animation's
+  exact pose. The predictor waits until a normal shot supplies the verified native filter binding.
+  It borrows the checked native capsule shape and uses the native stationary broadphase and
+  per-target narrowphase with private collectors, in the existing locked world-query context.
+  The ordered pipeline follows the body list and projected contact selector without inserting
+  contacts into the live weapon or firing it. Invalid identities, unsupported routes, stale results,
+  and overflows remain unknown rather than being treated as misses. See `game/hss_native_diag.cpp`
+  and `game/hss_native_pipeline.hpp`. No raycast fallback is used. The predictor is calibrated for
+  grounded, standard Hookshot aiming, not Longshot or Force Load HSS.
+- **Confidence and lifecycle.** The centre and up to six nearby axial checks help identify uncertain
+  boundaries; the confidence readout is not a probability. Query cadence adapts to aim motion,
+  and result reuse is identity- and distance-gated. A recent same-identity result can stay visible
+  through the item menu without running collision queries while paused. A scene transition may
+  temporarily replace the weapon record or set its ready bit without consuming storage.
+  Retain only the last confirmed point and capsule while unavailable, label the HUD as carried
+  when it cannot be verified, and read the fresh contact set once the live controller is confirmed.
+  Clear continuity on an actual shot or explicit storage reset. Do not carry a collision classification
+  from an old area.
+- **Verification.** The automated suites exercise storage, input cancellation, state/identity
+  transitions, contact parsing, result selection, confidence, and ABI guards. The IPS observer
+  stubs must match the module's patch marker; replace both IPS files and the module together.
+  `tools/verify_hss_native_patch.py` checks generated observer branches and pass-through paths;
+  `tools/verify_hss_native_material.py` checks the material predicate against a locally supplied
+  executable. See [Hookshot storage tools](LOAD-HSS.md) for manual tests.
+
 ### 9.17 GameData serialization, UInt/Vector3 layouts, WorldMgr, NaviMgr, CCT rotation and Sequence flags (1.0.0; 1.1.1 in brackets)
 - **`GameDataMgr` binary save/load:** `gd_request_save` is at `main+0x36FED60` [`main+0x37617B0`] and `gd_request_load`
   is at `main+0x36FEDD0` [`main+0x3761820`] (`bool (mgr, buf, int file_idx)`). Both operate on descriptor `0` in the

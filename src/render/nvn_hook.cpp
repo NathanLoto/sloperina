@@ -363,10 +363,7 @@ void draw_overlay(NvnQueue* queue, const NvnWindow* window, int tex_index) noexc
   const auto& ov = ov_ch.read_buf();
   const bool has_3d = ov.has_camera && (!ov.lines.empty() || !ov.tris.empty() || !ov.bars.empty() ||
                                         !ov.labels.empty());
-  const bool has_ui = frame.menu.visible || frame.watches.visible ||
-                      frame.input_display.visible || frame.guide.visible ||
-                      frame.log_notices.count > 0 || frame.splash.visible ||
-                      frame.pause_icon.visible || gpu_ui_fading();
+  const bool has_ui = frame.has_panels() || frame.pause_icon.visible || gpu_ui_fading();
 
   if ((!has_ui && !has_3d) || g_failed)
     return;

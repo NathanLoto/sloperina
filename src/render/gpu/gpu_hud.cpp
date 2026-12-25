@@ -141,6 +141,76 @@ void draw_watches_at_gpu(const WatchFrame& watches, f32 x, f32 y, f32 band_w, f3
   }
 }
 
+struct HudRect {
+  f32 x, y, w, h;
+};
+
+void draw_hss_gpu(const HssFrame& hud, i32 tex_w, i32 tex_h, f32 fp_px,
+                  HudRect watches, HudRect input) noexcept {
+  const std::string_view label = hud.visible ? hud.label() : std::string_view{};
+  const std::string_view contact = hud.visible ? hud.contact_label() : std::string_view{};
+  const std::string_view coords = hud.visible ? std::string_view(hud.coords.data()) : std::string_view{};
+  const std::string_view aim = hud.aim;
+  const std::string_view aim_coords = aim.empty()?std::string_view{}:std::string_view(hud.aim_coords.data());
+  const std::string_view confidence = aim.empty()?std::string_view{}:hud.aim_confidence;
+  const i32 title_px = static_cast<i32>(10.0f * fp_px + 0.5f);
+  const i32 coord_px = static_cast<i32>(9.0f * fp_px + 0.5f);
+  const f32 label_w = measure_text(label, FontFace::Bold, title_px);
+  const f32 gap = contact.empty() ? 0.0f : 10.0f * fp_px;
+  const f32 title_w = label_w + gap + measure_text(contact, FontFace::Bold, title_px);
+  const f32 coord_w = measure_text(coords, FontFace::Regular, coord_px);
+  const f32 centre = static_cast<f32>(tex_w) * 0.5f;
+  // Retain the same clearance from neighbouring HUD panels with the background removed.
+  const f32 aim_w = measure_text(aim, FontFace::Bold, title_px);
+  const f32 aim_coords_w=measure_text(aim_coords,FontFace::Regular,coord_px);
+  const f32 confidence_w=measure_text(confidence,FontFace::Regular,coord_px);
+  const f32 w = std::max({title_w, coord_w, aim_w, aim_coords_w, confidence_w}) + 36.0f * fp_px;
+  const f32 main_h = label.empty() ? 0.0f : (coords.empty() ? 19.0f : 31.0f);
+  const f32 h = (main_h + (aim.empty() ? 0.0f : 19.0f+12.0f*hud.aim_extra_lines())) * fp_px;
+  const f32 x = centre - w * 0.5f;
+  const f32 margin = 8.0f * fp_px;
+  f32 y = margin;
+
+  // Keep the top centre clear of watches and the input display, including attached panels.
+  if (input.y < watches.y)
+    std::swap(watches, input);
+  for (const auto& panel : {watches, input}) {
+    const f32 below = panel.y + panel.h + 2.0f * fp_px;
+    if (panel.w > 0 && panel.x < x + w && panel.x + panel.w > x && panel.y < y + h &&
+        below > y && below + h <= static_cast<f32>(tex_h) - margin)
+      y = below;
+  }
+
+  const auto color = rgb_to_gpu(hud.rgb(), 1.0f);
+  const f32 left = centre - title_w * 0.5f;
+  const f32 title_base = y + 4.0f * fp_px + static_cast<f32>(game_font_ascent(FontFace::Bold, title_px));
+  if (!label.empty())
+    push_run(left, title_base, label, FontFace::Bold, title_px, color, GlyphShadow::Off);
+  if (!contact.empty())
+    push_run(left + label_w + gap, title_base, contact, FontFace::Bold, title_px,
+             rgb_to_gpu(hud.contact_rgb(), 1.0f), GlyphShadow::Off);
+  if (!coords.empty()) {
+    const f32 coord_base = y + 17.0f * fp_px + static_cast<f32>(game_font_ascent(FontFace::Regular, coord_px));
+    push_run(centre - coord_w * 0.5f, coord_base, coords, FontFace::Regular, coord_px, color, GlyphShadow::Off);
+  }
+  if (!aim.empty()) {
+    const f32 aim_base = y + (main_h + 4.0f) * fp_px +
+                         static_cast<f32>(game_font_ascent(FontFace::Bold, title_px));
+    const auto aim_color=rgb_to_gpu(hud.aim_rgb ? hud.aim_rgb : HssFrame::kAmber,1.0f);
+    push_run(centre - aim_w * 0.5f, aim_base, aim, FontFace::Bold, title_px,
+             aim_color, GlyphShadow::Off);
+    f32 detail_base=y+(main_h+17.0f)*fp_px+
+        static_cast<f32>(game_font_ascent(FontFace::Regular,coord_px));
+    if (!aim_coords.empty()) {
+      push_run(centre-aim_coords_w*0.5f,detail_base,aim_coords,FontFace::Regular,coord_px,aim_color,GlyphShadow::Off);
+      detail_base+=12.0f*fp_px;
+    }
+    if (!confidence.empty())
+      push_run(centre-confidence_w*0.5f,detail_base,confidence,FontFace::Regular,coord_px,
+               rgb_to_gpu(0xD0D0D0u,1.0f),GlyphShadow::Off);
+  }
+}
+
 // The controls bar fades in when it's wanted and out when it isn't (a tenth a present), the last
 // text kept meanwhile.
 constexpr f32 kGuideFadeStep = 0.1f;
@@ -323,6 +393,8 @@ f32 emit_hud_widgets_gpu(const UiFrame& frame, i32 tex_w, i32 tex_h, f32 fp_px,
   }
   if (has_w) draw_watches_at_gpu(frame.watches, wx, wy, w_w, w_h, fp_px, band_op);
   if (has_i) draw_input_display_at_gpu(frame.input_display, ix, iy, i_w, i_h, fp_px, in_band_sc, band_op);
+  if (frame.hss.visible || !frame.hss.aim.empty())
+    draw_hss_gpu(frame.hss, tex_w, tex_h, fp_px, {wx, wy, w_w, w_h}, {ix, iy, i_w, i_h});
 
   // the notices go above the watches (and what's joined to them) in the bottom-right corner
   if (has_w && frame.watches.corner == PanelCorner::BottomRight)

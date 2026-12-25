@@ -30,6 +30,7 @@
 #include "game/camera.hpp"
 #include "game/env.hpp"
 #include "game/game_patch.hpp"
+#include "game/hss_native_diag.hpp"
 #include "game/gamedata.hpp"
 #include "game/link.hpp"
 #include "game/nav_state.hpp"
@@ -799,6 +800,7 @@ void publish_ui_frame(MenuSystem& ms) noexcept {
   ui_buf.watches.show_header = cs.watch_box_header;
   ui_buf.watches.count = 0;
   ui_buf.input_display.visible = false;
+  ui_buf.hss.visible = false;
   ui_buf.guide.visible = false;
   ui_buf.splash.visible = false;
   ui_buf.quick_pick.visible = false;
@@ -832,6 +834,7 @@ void publish_ui_frame(MenuSystem& ms) noexcept {
   if (hud_hidden() && !open) {
     ui_buf.watches.visible = false;
     ui_buf.input_display.visible = false;
+    ui_buf.hss.visible = false;
     ui_buf.splash.visible = false;
     ui_buf.log_notices.count = 0;
   }
@@ -1046,6 +1049,7 @@ __attribute__((used)) void ootgz_module_init() {
       reinterpret_cast<gz::uptr>(&ootgz_frame_entry);
   gz::platform::log_raw(build->version);
   gz::platform::log_raw("frame hook installed");
+  gz::game::init_hss_native_diag(gz::game::active_env());
   auto& trail = gz::features::trail_feature();  // before the hooks, as its checks are logged
   if (const char* terr = trail.on_module_init(main_base))
     gz::platform::log_raw(terr);

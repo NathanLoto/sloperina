@@ -148,6 +148,15 @@ inline u32 held_with_remote(const IInput& inp) noexcept {
   return inp.held() | (arb.remote_active ? arb.remote_buttons : 0u);
 }
 
+// Match the game's effective held-button state, including buffered and
+// remote inputs and menu/camera masking, without modifying the arbitrator.
+inline u32 effective_game_buttons(const IInput& inp) noexcept {
+  nn::hid::NpadFullKeyState state{};
+  state.buttons=inp.held();
+  filter_npad_states(inp.arbitrator(),&state,1);
+  return static_cast<u32>(state.buttons);
+}
+
 class NpadInput final : public IInput {
  public:
   constexpr NpadInput() noexcept = default;

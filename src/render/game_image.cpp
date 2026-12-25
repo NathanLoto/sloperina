@@ -224,7 +224,9 @@ constinit Part g_shared{};
 constinit Part g_icons{};
 constinit usize g_lo = 0, g_hi = 0;  // the pictures the file being read has: [lo, hi)
 constinit usize g_icon = 0;          // DecodeIcon: the picture being read
-constinit game::RomFile g_file{};
+// Default initialization uses RomFile's constexpr constructor and member
+// initializers. GCC 14 rejects the redundant {} for its non-literal type.
+constinit game::RomFile g_file;
 constinit game::ZstdStream* g_stream = nullptr;
 constinit GameBuf g_head{};  // the file's start, until the records are read
 constinit u64 g_head_len = 0, g_head_need = 0;

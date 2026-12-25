@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "core/math.hpp"
+#include "core/binary.hpp"
 #include "core/types.hpp"
 
 namespace gz::game {
@@ -53,5 +54,66 @@ uptr phive_hknp_motion_at(uptr world, u32 motion_id) noexcept;
 // Shared terrain / LOS raycast service (used by voidmap, guardview, placer).
 bool phive_raycast_ready() noexcept;
 std::optional<RaycastHit> phive_ground_cast(Vec3 from, Vec3 to) noexcept;
-
+// Native capsule-overlap outcome and its confidence variants.
+enum class HssAimContact : u8 { Unknown, Miss, Clank, Hookable, Mixed, Near, NearHookable, NearClank, SampledMiss, SampledClank, SampledHookable };
+constexpr const char* hss_aim_contact_name(HssAimContact c) noexcept {
+  switch (c) {
+    case HssAimContact::Miss: return "miss";
+    case HssAimContact::Clank: return "clank";
+    case HssAimContact::Hookable: return "success";
+    case HssAimContact::Mixed: return "mixed";
+    case HssAimContact::Near: return "near";
+    case HssAimContact::NearHookable: return "near_success";
+    case HssAimContact::NearClank: return "near_clank";
+    case HssAimContact::SampledMiss: return "sampled_miss";
+    case HssAimContact::SampledClank: return "sampled_clank";
+    case HssAimContact::SampledHookable: return "sampled_success";
+    default: return "unknown";
+  }
+}
+// Verified typical native dimensions, used for geometry diagnostics.
+// The live predictor and viewer require the actual decoded native shape.
+inline constexpr f32 kHssCapsuleRadius = 0.075f;
+inline constexpr f32 kHssCapsuleLength = 0.20f;
+struct HssCapsuleGeometry {
+  f32 radius = kHssCapsuleRadius;
+  f32 length = kHssCapsuleLength;
+};
+struct HssNativeCapsule {
+  Vec3 a{}, b{};
+  f32 radius = 0;
+  // Only use dimensions live when the native axis and origin agree with
+  // the independently calibrated world-space contact geometry.
+  std::optional<HssCapsuleGeometry> aligned_geometry() const noexcept {
+    const Vec3 rear = a.z <= b.z ? a : b, front = a.z <= b.z ? b : a;
+    if (!rear.bounded(0.001f) || !(front.x > -0.001f && front.x < 0.001f &&
+        front.y > -0.001f && front.y < 0.001f) ||
+        !(front.z > 0.05f && front.z < 0.40f)) return std::nullopt;
+    return HssCapsuleGeometry{radius, front.z - rear.z};
+  }
+};
+// hknpConvexShape (Havok 2025.2): per-field relative offset + count,
+// packed 12-byte vertices and convex radius. Restrict reads to the
+// verified 0xB0 allocation, never follow a relative offset outside it.
+inline std::optional<HssNativeCapsule> decode_hss_native_capsule(std::span<const u8> bytes) noexcept {
+  if (bytes.size() != 0xb0 || load_le<u32>(bytes.data()+8) != 0xb0 ||
+      load_le<u32>(bytes.data()+0x3c) != 2 || load_le<u32>(bytes.data()+0x4c) != 0)
+    return std::nullopt;
+  const i32 rel = load_le<i32>(bytes.data()+0x38);
+  if (rel < 0 || rel > 0xb0 - 0x38 - 24 || (rel & 3)) return std::nullopt;
+  const usize at = 0x38 + static_cast<usize>(rel);
+  if (at < 0x78) return std::nullopt;
+  HssNativeCapsule c{load_le<Vec3>(bytes.data()+at), load_le<Vec3>(bytes.data()+at+12),
+                     load_le<f32>(bytes.data()+0x68)};
+  if (!c.a.bounded(1.0f) || !c.b.bounded(1.0f) ||
+      !(c.radius > 0.025f && c.radius < 0.20f) ||
+      !(dist_sq(c.a,c.b) > 0.05f*0.05f && dist_sq(c.a,c.b) < 0.40f*0.40f))
+    return std::nullopt;
+  return c;
+}
+// For a unit contact normal pointing toward the capsule, this is the
+// inferred support in the direction opposite the normal.
+constexpr f32 hss_capsule_support(Vec3 normal, HssCapsuleGeometry g = {}) noexcept {
+  return g.radius + g.length * (normal.z < 0.0f ? -normal.z : 0.0f);
+}
 }  // namespace gz::game

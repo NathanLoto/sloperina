@@ -45,7 +45,7 @@ COMMON_FLAGS          = -O2 $(DEBUG_INFO) -Wall -Wextra -Wno-unused-parameter $(
                         -fno-math-errno -fvisibility=hidden -ffunction-sections -fdata-sections \
                         -fno-asynchronous-unwind-tables -fno-unwind-tables \
                         -fno-stack-protector -fno-plt -fno-common \
-                        -I$(SRCDIR) -I$(OBJDIR) $(addprefix -D,$(OPTIONS))
+                        -I$(SRCDIR) -I$(OBJDIR) -DHSS_ORDERED_AIM $(addprefix -D,$(filter-out HSS_ORDERED_AIM,$(OPTIONS)))
 CFLAGS                = -std=gnu11 -MMD -MP $(COMMON_FLAGS)
 CXXFLAGS              = -std=c++23 -MMD -MP $(COMMON_FLAGS) \
                         -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit
@@ -59,7 +59,7 @@ LDLIBS                = -lgcc
 # -ffp-contract=off: a*b+c stays two roundings at every -O level and on every host (GCC fuses it into one fma
 # on aarch64 at -O2 only), so the suites' hashes of drawn geometry are the same under test-asan's -O1 and on x86.
 HOST_FPFLAGS          = -ffp-contract=off
-HOST_CXXFLAGS         = -std=c++23 -O2 -MMD -MP -fno-math-errno $(HOST_FPFLAGS) -Wall -Wextra -Werror -Wno-unused-parameter -I$(SRCDIR)
+HOST_CXXFLAGS         = -std=c++23 -O2 -MMD -MP -fno-math-errno $(HOST_FPFLAGS) -Wall -Wextra -Werror -Wno-unused-parameter -I$(SRCDIR) -DHSS_ORDERED_AIM
 # Host unit tests: their objects live under HOST_OBJDIR, built with HOST_SANFLAGS added (test-asan sets both).
 HOST_OBJDIR          ?= $(OBJDIR)
 HOST_SANFLAGS        ?=

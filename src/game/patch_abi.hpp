@@ -8,13 +8,23 @@ namespace gz::game {
 
 // Shared between the NSO module and host/mkips: the module only installs its frame hook
 // when the patch marker in main matches kPatchVersion and the running game's revision.
-inline constexpr u32 kPatchVersion = 7;  // 6: no-void stub; 7: trail stub
+inline constexpr u32 kPatchVersion = 19;  // 19: conservative native boundary and miss guard
 inline constexpr char kPatchMarker[8] = {'O', 'O', 'T', 'G', 'Z', '\0', '\0', '\0'};
 inline constexpr u32 kStubOffset = 0x40;
 inline constexpr u32 kStoresOffset = 0x80;
 inline constexpr u32 kNoVoidOffset = 0x200;
 inline constexpr u32 kTrailOffset = 0x240;
 inline constexpr u32 kTrailOriginalInsn = 0x6D010F44u;  // stp d4, d3, [x26, #0x10]
+
+// Game 1.0.0 only. Observe stationary-route geometry results immediately after the native
+// shape query and the world closest-points return inside the native locked wrapper.
+// Both displaced instructions are replayed after the observer returns.
+inline constexpr u32 kHssNativeRevision = 65536;
+inline constexpr u32 kHssNativeSites[2] = {0x39CB48C, 0x490458};
+inline constexpr u32 kHssNativeOffsets[2] = {0x360, 0x4B0};
+inline constexpr u32 kHssNativeSlots[2] = {0x4E2A088, 0x4E2A090};
+inline constexpr u32 kHssNativePrevInsn[2] = {0x97749918u, 0xD63F0100u};
+inline constexpr u32 kHssNativeOriginalInsn[2] = {0x3948F3E8u, 0xF9404394u};
 
 // Bit indices in main+lock_slot (8-byte word in main's bss).
 inline constexpr u32 kLockBitX = 0;

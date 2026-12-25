@@ -24,8 +24,8 @@ namespace {
 constexpr i32 kSettingsVersion = 2;
 constexpr usize kTextMax = 4096;  // the file's size limit, both ways
 constexpr u32 kSaveGapFrames = 2 * 60;
-constexpr u32 kLogGapFrames = 60;
-constexpr usize kLogChunk = 8192;  // the most log text written at once
+constexpr u32 kLogGapFrames = 15;
+constexpr usize kLogChunk = 16384;  // the most log text written at once
 
 constexpr std::array<i32, 4> kMenuScales = {0, 32, 40, 48};  // menu_size 0..3
 

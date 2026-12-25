@@ -5,9 +5,84 @@
 
 #include "app/feature.hpp"
 #include "core/math.hpp"
+#include "core/string.hpp"
 #include "game/hookshot.hpp"
+#include "game/camera.hpp"
+#include "game/link.hpp"
+#include "game/phive.hpp"
 
 namespace gz::features {
+
+// The predictor never substitutes a raycast or other result when unbound.
+constexpr std::string_view hss_native_wait_label(bool available,bool bound) noexcept {
+  return !available?"HSS aim: native unavailable":
+      !bound?"HSS aim: fire hookshot once to initialize":"";
+}
+
+// The game can preallocate both weapon records. Ownership, not record
+// presence, determines the preferred weapon (as in resolve_preferred_hookshot).
+// Stock -1 is an unavailable read, not evidence of an owned Longshot.
+enum class HssAimWeapon : u8 { Unknown, Hookshot, Longshot };
+constexpr HssAimWeapon hss_aim_weapon(i32 hook_stock, i32 long_stock,
+    game::HookshotRecordPresence long_presence) noexcept {
+  if (long_stock > 0) return HssAimWeapon::Longshot;
+  if (long_stock == 0 || hook_stock > 0 ||
+      long_presence == game::HookshotRecordPresence::Absent)
+    return HssAimWeapon::Hookshot;
+  return HssAimWeapon::Unknown;
+}
+
+// A release can be observed by the game a few frames after the input
+// changes. Keep only a recent pre-release sample from the same record.
+constexpr bool hss_fresh_aim_release(u32 frame,u32 aim_frame,uptr rec,uptr aim_rec) noexcept {
+  return rec && rec==aim_rec && frame-aim_frame<=4u;
+}
+
+// Presentation-only bridge for the asynchronous query pipeline after item
+// pause. A cached result is never submitted to the collision predictor.
+struct HssPauseAimCache {
+  struct Sample {
+    Vec3 point{};
+    game::HssCapsuleGeometry capsule{};
+    game::HssAimContact outcome=game::HssAimContact::Unknown;
+    u8 boundary=0;
+    u32 frame=0;
+    uptr rec=0, bullet=0, set=0;
+  };
+  std::optional<Sample> sample{};
+  bool frozen=false;
+  std::optional<u32> resumed_at{};
+  void reset() noexcept { *this={}; }
+  void remember(Sample s) noexcept {
+    sample=s; frozen=false; resumed_at.reset();
+  }
+  bool pending(u32 frame) const noexcept {
+    return resumed_at && frame-*resumed_at<=2u;
+  }
+  bool identity(uptr rec,uptr bullet,uptr set) const noexcept {
+    return sample && rec && bullet && set && sample->rec==rec &&
+        sample->bullet==bullet && sample->set==set;
+  }
+  bool near(Vec3 point) const noexcept {
+    return sample && dist_sq(sample->point,point)<=0.01f*0.01f;
+  }
+  bool freeze(u32 frame,uptr rec,uptr bullet,uptr set,
+      std::optional<Vec3> point={}) noexcept {
+    if (!identity(rec,bullet,set) || (point && !near(*point)) ||
+        (!frozen && !pending(frame) && frame-sample->frame>4u)) {
+      reset(); return false;
+    }
+    frozen=true; resumed_at.reset();
+    return true;
+  }
+  void resume(u32 frame) noexcept {
+    if (frozen) { frozen=false; resumed_at=frame; }
+    if (resumed_at && !pending(frame)) reset();
+  }
+  bool reuse(u32 frame,Vec3 point,uptr rec,uptr bullet,uptr set) const noexcept {
+    return pending(frame) && identity(rec,bullet,set) && near(point);
+  }
+};
 
 struct HookshotState {
   bool active = false;
@@ -20,17 +95,19 @@ class HsStoreFeature final : public app::Feature {
  public:
   constexpr std::string_view name() const noexcept override { return "hsstore"; }
   void on_frame(bool menu_open) noexcept override;
+  void on_input(platform::InputArbitrator& arb) noexcept override;
+  void on_ui_frame(render::UiFrame& ui) noexcept override;
   void on_overlay(render::Overlay3D& ov) noexcept override;
   void on_menu(app::MenuBuilder& root) noexcept override;
   void on_settings(app::SettingsVisitor& v) noexcept override;
   std::span<const app::FeatureVerb> remote_verbs() const noexcept override;
   bool remote_hsstore(std::string_view args, StringSink& out) noexcept;
 
-  // -1 no record, 0 no storage, 1 storage (the most of the longshot's and the hookshot's).
+  // -1 unavailable, 0 no storage, 1 storage on either weapon.
   int have() const noexcept;
   // Whether `weapon_key`'s record holds storage now.
   bool storage_held(u32 weapon_key) const noexcept;
-  // The first weapon record's shot, with `stored` from have(); nullopt while have() < 0.
+  // Prefer the active shot, then the weapon holding storage. nullopt while have() < 0.
   std::optional<HookshotState> read_state() const noexcept;
   // The hook out now near Link, else the furthest point the last shot's hook reached this session.
   std::optional<Vec3> hook_pos() const noexcept;
@@ -40,24 +117,131 @@ class HsStoreFeature final : public app::Feature {
   void sync_storage_state(u32 weapon_key, bool stored) noexcept;
 
   bool show_overlay = false;
-  bool force_storage = false;
+  bool show_hookshot_body = false;
+  bool show_status = false;
+  bool show_status_coordinates = false;
+  bool aim_diagnostic = false;
+  bool show_aim_coordinates = false;
+  bool show_aim_confidence = false;
 
-  // One weapon's shots: storage is the last shot ending with the hook never out of state 0, kept
-  // until its ready flag is set again while idle.
+ private:
+  enum class Force : u8 { Off, Hit, Load };
+  Force force_ = Force::Off;
+  bool pressing_b_ = false;
+  void set_force(Force mode) noexcept;
+
+  // Only keep the position across this shot. The addresses identify the original
+  // scene and weapon record and are never dereferenced after capture.
+  struct LoadShot {
+    Vec3 feet;
+    uptr link;
+    uptr rec;
+    uptr scene;
+    bool extending = false;
+    bool cancel_sent = false;
+  };
+
   struct Track {
-    bool stored = false;
-    int have = -1;
+    uptr rec = 0;  // identity only, look it up again each frame
+    game::HookshotStorage storage{};
+    std::optional<Vec3> traced_contact{};
+    int have() const noexcept {
+      if (!rec || storage.state == game::HookshotStorage::Unknown)
+        return -1;
+      return storage.state == game::HookshotStorage::Held ? 1 : 0;
+    }
     bool last_active = false;
     bool shot_on = false;
     bool shot_used = false;
     bool shot_forced = false;
     u8 shot_states = 0;
     int shot_frames = 0;
+    std::optional<LoadShot> load;
   };
 
- private:
+  // Diagnostic state is separate from shot tracking and never modifies a live weapon.
+  struct AimFrame {
+    u32 frame = 0;
+    game::LinkState link_state{};
+    std::optional<Vec3> feet{};
+    std::optional<game::CameraPose> camera{};
+    std::optional<Vec3> estimate{};
+    game::HssAimContact prediction = game::HssAimContact::Unknown;
+    u8 boundary_mask = 0;
+    bool native_bound=false;
+    bool aiming=false;
+    HssAimWeapon weapon=HssAimWeapon::Unknown;
+    std::optional<std::array<f32, 12>> weapon_r{};
+    std::optional<std::array<f32, 12>> weapon_l{};
+    std::array<std::optional<game::HookshotAimSample>, 2> weapons{};
+  };
+  std::optional<AimFrame> aim_previous_{};
+  std::optional<AimFrame> aim_last_held_{};
+  uptr aim_scene_ = 0;
+  uptr aim_link_ = 0;
+  FixedString<64> aim_map_{};
+  HssPauseAimCache aim_pause_cache_{};
+  u32 aim_ticks_ = 0;
+  bool aim_inventory_ = false;
+  std::array<bool, 2> aim_finished_{};
+  std::array<std::optional<Vec3>, 2> aim_released_estimate_{};
+  struct AimActual { Vec3 center; game::HssCapsuleGeometry geometry; u32 frame; };
+  std::optional<AimActual> aim_actual_{};
+  std::optional<Vec3> aim_marker_{};
+  std::optional<game::HssCapsuleGeometry> aim_capsule_{};
+  game::HssAimContact aim_prediction_ = game::HssAimContact::Unknown;
+  u8 aim_boundary_mask_ = 0;
+  std::string_view aim_label_{};
+  bool aim_frozen_=false;
+  // A pause freezes the last completed display, not an in-flight query.
+  void clear_aim_display() noexcept;
+  void aim_probe_frame(bool menu_open) noexcept;
+  void aim_probe_after_frame() noexcept;
+  void trace_aim_frame(const AimFrame& f, const char* phase,
+                       std::optional<usize> only = std::nullopt,
+                       bool pre_release = false) noexcept;
+
   void weapon_frame(usize i) noexcept;
   void hook_track_frame() noexcept;
+
+  // Read-only investigation. Never consulted by have(), force modes,
+  // storage writes, the HUD or the native collision predictor.
+  struct TransitionTrace {
+    bool armed=false, shot_seen=false;
+    int previous_have=-1;
+    u32 ticks=0;
+    uptr scene=0, link=0;
+    FixedString<64> map{};
+    std::optional<Vec3> last_confirmed{};
+    std::optional<game::HookshotStorageProbe::Signals> previous{};
+    std::optional<bool> contact{}, hookable{};
+  };
+  std::array<TransitionTrace,2> transition_trace_{};
+  void trace_storage_transition() noexcept;
+
+  // Copies of confirmed world-space storage only. No live object pointers
+  // are retained for dereference and no cached contact is ever published.
+  struct RetainedStorage {
+    Vec3 pos{};
+    game::HookshotStorageContinuity continuity{};
+    std::optional<game::HookshotBodyCapsule> capsule{};
+    uptr origin_scene=0; // identity only
+    FixedString<64> origin_map{};
+    bool crossed=false;
+    u32 missing_frames=0;
+  };
+  std::array<std::optional<RetainedStorage>,2> retained_{};
+  u32 storage_no_link_frames_=0;
+  const game::HookshotStorageContinuity* storage_continuity(usize i) const noexcept {
+    return retained_[i]? &retained_[i]->continuity:nullptr;
+  }
+  void update_retained_storage() noexcept;
+  bool carried_storage(usize i) const noexcept {
+    return retained_[i] && retained_[i]->crossed && track_[i].have()!=1;
+  }
+  bool any_carried_storage() const noexcept {
+    return carried_storage(0) || carried_storage(1);
+  }
 
   std::array<Track, 2> track_{};
   Vec3 hook_far_{};

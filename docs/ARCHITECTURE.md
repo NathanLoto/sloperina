@@ -136,6 +136,9 @@ src/
 │   ├── events.hpp / .cpp         # EventMgr request builder/submitter & running check
 │   ├── camera.hpp / .cpp         # World/view/projection extraction & CameraSteer vtable hijack
 │   ├── phive.hpp / .cpp          # Phive PhysicsMgr, Havok world traversal, raycasts, CCT body/property
+│   ├── hss_native_*.hpp / .cpp   # Checked native hookshot capsule query, ordered contact selection and observers
+│   ├── hss_aim_stability.hpp      # Prediction freshness and confidence
+│   ├── hss_release_pose.hpp       # Bounded two-bone release-position fit
 │   ├── pause_mgr.hpp / .cpp      # PauseMgr bitmasks & request counts
 │   ├── safety_mgr.hpp / .cpp     # GameSafetyMgr vtable lookup & applied safety settings
 │   ├── nav_state.hpp / .cpp      # UIMgr message window & active screen inspection
@@ -201,7 +204,7 @@ src/
 │   │   ├── position.hpp / .cpp   # Save/load position + coordinate editor
 │   │   ├── lock.hpp / .cpp       # Axis locks (X/Y/Z) & no-void patch bits
 │   │   ├── levitate.hpp / .cpp   # Levitation, hover, CCT no-hit & fall protection
-│   │   ├── hsstore.hpp / .cpp    # Hookshot storage watch & force trigger (1.0.0)
+│   │   ├── hsstore.hpp / .cpp    # Hookshot storage tracker and HUD, hit and load triggers (1.0.0)
 │   │   ├── ragdoll.hpp / .cpp    # On-demand ragdoll trigger
 │   │   ├── tpose.hpp / .cpp      # Ocarina-breath T-pose lock
 │   │   ├── lank.hpp / .cpp       # Lank / Lonk animation-pack patch
@@ -255,12 +258,14 @@ src/
 └── host/                         # Layer 6: Host build utilities
     └── mkips.cpp                 # IPS32 patch generator (reads game/builds.hpp directly; no awk script!)
 
-tests/                            # Real C++23 host unit tests (14 suites linking core/ + game/ + app/ + features/)
+tests/                            # Real C++23 host unit tests (16 suites linking core/ + game/ + app/ + features/)
 ├── fakes/                        # fake_fs.hpp, fake_got.hpp, fake_log.hpp, fake_svc.hpp, host_sdfs_stub.cpp, host_stubs.cpp
 ├── golden/                       # expected output: test_memfile_szm_golden's .szm files (rewriting them: §3.6)
 ├── test_core.cpp
 ├── test_fs_adapter.cpp
 ├── test_gamepatch.cpp
+├── test_hss_native_diag.cpp
+├── test_hsstore.cpp
 ├── test_lang.cpp
 ├── test_memfile.cpp
 ├── test_memfile_actors.cpp

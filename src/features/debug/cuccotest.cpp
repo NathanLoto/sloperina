@@ -157,10 +157,10 @@ void CuccoTestFeature::on_frame_end() noexcept {
   auto& arb = platform::npad_input().arbitrator();
   if (press_left_ > 0) {
     --press_left_;
-    arb.test_buttons = app::btn::A;
+    arb.test_buttons |= app::btn::A;
     pressing_ = true;
   } else if (pressing_) {
-    arb.test_buttons = 0;
+    arb.test_buttons &= ~app::btn::A;
     pressing_ = false;
   }
 }

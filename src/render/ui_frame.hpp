@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <string_view>
 
 #include "core/triple_buffer.hpp"
@@ -198,6 +199,53 @@ struct GuideFrame {
   std::array<char, 192> text{};
 };
 
+struct HssFrame {
+  bool visible = false;
+  bool stored = false;
+  bool uncertain = false;
+  bool carried = false; // previously confirmed, not presently verifiable
+  std::optional<bool> contact{};
+  std::optional<bool> hookable{};
+  std::array<char, 56> coords{};
+  std::string_view aim{};  // optional independent diagnostic line; static label
+  std::array<char, 64> aim_coords{}; // owned by published UiFrame, never a borrowed buffer
+  std::string_view aim_confidence{}; // optional static diagnostic label
+  // confidence must refer to an immutable label, as aim itself does.
+  void set_aim_details(bool show_coords,f32 x,f32 y,f32 z,std::string_view confidence) noexcept;
+  // Additional lines require an active aim label. Keep layout and
+  // measurement in sync, including the case where stored HUD is off.
+  u8 aim_extra_lines() const noexcept {
+    return aim.empty()?0:u8((aim_coords[0]!=0)+!aim_confidence.empty());
+  }
+  u32 aim_rgb = 0;  // Zero sentinel keeps the large UiFrame buffer in .bss.
+
+  static constexpr u32 kGreen = 0x64F591u;
+  static constexpr u32 kAmber = 0xFFD06Bu;
+  std::string_view label() const noexcept {
+    if (carried)
+      return "Have HSS: carried";
+    if (uncertain)
+      return "Have HSS: ?";
+    return stored ? "Have HSS: yes" : "Have HSS: no";
+  }
+  u32 rgb() const noexcept { return (carried || uncertain) ? kAmber : (stored ? kGreen : 0xFF5959u); }
+  std::string_view contact_label() const noexcept {
+    if (!stored)
+      return {};
+    if (!contact)
+      return "Contact: ?";
+    if (*contact && hookable)
+      return *hookable ? "Contact: hookable" : "Contact: clank";
+    return *contact ? "Contact: unknown" : "Contact: no";
+  }
+  u32 contact_rgb() const noexcept {
+    if (!contact.value_or(false))
+      return kAmber;
+    if (!hookable) return kAmber;
+    return *hookable ? kGreen : 0xFF5959u;
+  }
+};
+
 struct PauseIconState {
   bool visible = false;
   bool stepping = false;
@@ -244,9 +292,15 @@ struct UiFrame {
   WatchFrame watches{};
   LogFrame log_notices{};
   InputDisplayFrame input_display{};
+  HssFrame hss{};
   GuideFrame guide{};
   PauseIconState pause_icon{};
   SplashState splash{};
+
+  bool has_panels() const noexcept {
+    return menu.visible || watches.visible || input_display.visible || hss.visible || !hss.aim.empty() ||
+           guide.visible || log_notices.count > 0 || splash.visible;
+  }
 };
 
 // Publishes text panels from the game thread to the NVN render thread without locks.
