@@ -173,12 +173,22 @@ uptr hookshot_weapon_record(const GameEnv& env, u32 key) noexcept;
 enum class HookshotRecordPresence : u8 { Unknown, Absent, Present };
 HookshotRecordPresence hookshot_record_presence(const GameEnv& env,u32 key) noexcept;
 
-// A previously confirmed controller/point. Identities are compared against
-// fresh reads, never dereferenced from this snapshot; any real shot clears it.
+// A controller/point snapshot: confirmed storage or a provisional load candidate.
+// Identities are compared against fresh reads, never dereferenced from this
+// snapshot; any real shot clears it. A provisional point requires a completed
+// save-load handshake before it can be used as storage continuity.
 struct HookshotStorageContinuity {
   uptr rec=0, bullet=0;
   Vec3 pos{};
 };
+
+// Structural evidence for an interrupted shot during a save load. The
+// native controller can retain its old velocity until the load completes.
+// This does NOT confirm storage; only read_hookshot_storage may do that.
+// Caller must establish the save-load event, match the captured point and
+// identity, then require the usual live checks including zero velocity.
+std::optional<HookshotStorageContinuity> read_hookshot_load_candidate(
+    const GameEnv& env, uptr rec) noexcept;
 
 // The hook can hold storage even in empty space. Contact says only whether the controller
 // has a live collision entry. Hookable is a provisional prediction, not a verified material ID.

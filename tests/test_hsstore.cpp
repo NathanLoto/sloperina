@@ -608,6 +608,174 @@ void test_diagnostic_logging() {
   std::puts("test_hsstore: diagnostic logging is opt-in, preserves storage and logs contact edges");
 }
 
+// Model the real log sequence without enabling verbose logging, touching
+// native physics or using Force Load HSS. The mocked GameData keys match
+// the two loading flags in the user's Goron City traces.
+struct SaveLoadFlags {
+  uptr objects=mem.base+0x1800;
+  void setup() {
+    const uptr mgr=mem.base+0x1600,table=mem.base+0x1900;
+    build.gd_mgr_ptr.value=0x110;
+    put(mem.base+0x110,mem.base+0x118);
+    put(mem.base+0x118,mgr);
+    put(mgr+kGdBoolType,GdTypeEntry{mem.base+build.vt_bool_type,2,0,objects,table,0,8});
+    const std::array keys{field::kIsLoadingBanc.hash,murmur3("System_IsSaveLoading")};
+    for (u32 i=0;i<keys.size();++i) {
+      u32 slot=keys[i]%8;
+      while (get<u32>(table+8*slot)) slot=(slot+1)%8;
+      put(table+8*slot,std::array<u32,2>{keys[i],i});
+    }
+    set(false,false);
+  }
+  void set(bool banc,bool save) {
+    put<u8>(objects+0x16,banc);
+    put<u8>(objects+0x18+0x16,save);
+  }
+};
+
+void test_legitimate_load_hss(usize index,bool stale_velocity) {
+  setup();
+  SaveLoadFlags load;
+  load.setup();
+  HsStoreFeature f;
+  f.show_status=true;
+  f.show_status_coordinates=true;
+  const auto w=weapon(index);
+  assert(!f.diagnostic_logging);
+  f.on_frame(false);
+  // Cold normal reload and an ordinary flight are not storage, even
+  // if the record later retains the normal 0x20 storage permission bit.
+  load.set(true,false);
+  tick(f,w,false,0,true);
+  expect_hud(f,false);
+  load.set(false,true);
+  tick(f,w,false,0,true);
+  expect_hud(f,false);
+  load.set(false,false);
+  tick(f,w,false,0,true);
+  tick(f,w,true,0,true);
+  tick(f,w,true,2);
+  tick(f,w,false,0,true);
+  expect_hud(f,false);
+
+  // The two-frame interrupted reload: state 0 -> 1 -> idle, no flight,
+  // ready=0, enabled/suppressed at the feet. Later the game clears stale
+  // velocity and sets ready=1 in the same update (log f6372/f7822).
+  put<u8>(w.rec+0xd9,0x2a);
+  tick(f,w,true,0,true);
+  load.set(true,false);
+  arm_live(w,kFeet);
+  put<u8>(w.rec+0xd9,0x2a);
+  if (stale_velocity) put(w.bullet+0x7c,Vec3{-85.38506f,-7.24731f,17.66659f});
+  const auto set=get<uptr>(w.bullet+0xf0);
+  put<u32>(set+0xa0,1);
+  put<u32>(set+8,0);
+  tick(f,w,true,1,true);
+  tick(f,w,false,0,false);
+  const auto candidate=read_hookshot_load_candidate(active_env(),w.rec);
+  assert(candidate && candidate->bullet==w.bullet && dist_sq(candidate->pos,kFeet)==0);
+  if (stale_velocity)
+    expect_hud(f,false,{},true,std::nullopt,true);
+  else
+    expect_hud(f,true,"X: -4.50   Y: 8.25   Z: 17.88",true,false);
+  assert(mem.writes==0);
+  load.set(false,true);
+  tick(f,w,false,0,false);
+  assert(mem.writes==0);
+  if (stale_velocity) {
+    // Seeing the save flag is not the same as completion. Even a
+    // stationary, ready controller cannot be promoted while it is set.
+    put(w.bullet+0x7c,Vec3{});
+    tick(f,w,false,0,true);
+    expect_hud(f,false,{},true,std::nullopt,true);
+    put(w.bullet+0x7c,Vec3{-85.38506f,-7.24731f,17.66659f});
+  }
+  load.set(false,false);
+  tick(f,w,false,0,false);
+  // Save teleports Link elsewhere, storage remains at the old point.
+  put(link+off::kActorPos,kAfter);
+  if (stale_velocity) {
+    // Ready by itself, even when the handshake has completed, cannot
+    // confirm a nonzero velocity.
+    tick(f,w,false,0,true);
+    expect_hud(f,false,{},true,std::nullopt,true);
+    assert(!f.storage_held(w.key));
+  }
+  put(w.bullet+0x7c,Vec3{});
+  const auto entry=w.rec+0x2700,pair=w.rec+0x2800;
+  put<u32>(set+8,1);
+  put(set+0x28,entry);
+  put(entry,pair);
+  put<u32>(pair+0x44,0);
+  tick(f,w,false,0,true);
+  expect_hud(f,true,"X: -4.50   Y: 8.25   Z: 17.88",true,true,false,false);
+  assert(f.storage_held(w.key) && mem.writes==0);
+  // The next update must still read live contact using confirmed
+  // continuity, not the now-cleared provisional record.
+  put<u32>(pair+0x44,0x1100);
+  tick(f,w,false,0,true);
+  expect_hud(f,true,"X: -4.50   Y: 8.25   Z: 17.88",true,true,false,true);
+  tick(f,w,true,0,true);
+  assert(!f.storage_held(w.key));
+  disable(w.bullet);
+  suppress(w.body,false);
+  tick(f,w,true,2);
+  tick(f,w,false,0,true);
+  expect_hud(f,false);
+  assert(mem.writes==0 && moves==0);
+}
+
+enum class RejectLegitimateLoad { NoSave, NormalFlight, WrongPoint, Moved, Disabled, Scene, Restore, Timeout };
+
+void test_legitimate_load_rejection(RejectLegitimateLoad why) {
+  setup();
+  SaveLoadFlags load;
+  load.setup();
+  HsStoreFeature f;
+  f.show_status=true;
+  const auto w=weapon(1);
+  f.on_frame(false);
+  tick(f,w,true,0,true);
+  if (why==RejectLegitimateLoad::NormalFlight) tick(f,w,true,2);
+  load.set(true,false);
+  arm_live(w,why==RejectLegitimateLoad::WrongPoint?kAfter:kFeet);
+  put(w.bullet+0x7c,Vec3{20,0,0});
+  put<u8>(w.rec+0xd9,0x2a);
+  tick(f,w,true,1,true);
+  tick(f,w,false,0,false);
+  if (why!=RejectLegitimateLoad::NoSave && why!=RejectLegitimateLoad::Timeout) {
+    load.set(false,true);
+    tick(f,w,false,0,false);
+  }
+  load.set(false,false);
+  if (why==RejectLegitimateLoad::Moved) {
+    put(w.bullet+0x4c,kAfter);
+    tick(f,w,false,0,true);
+    put(w.bullet+0x4c,kFeet);
+  } else if (why==RejectLegitimateLoad::Disabled) {
+    disable(w.bullet);
+    tick(f,w,false,0,true);
+    enable(w.bullet);
+  } else if (why==RejectLegitimateLoad::Scene) {
+    put(scene_slot,mem.base+0x1500);
+  } else if (why==RejectLegitimateLoad::Restore) {
+    f.sync_storage_state(w.key,false);
+  } else if (why==RejectLegitimateLoad::Timeout) {
+    for (int i=0;i<125;++i) tick(f,w,false,0,false);
+    load.set(false,true);
+    tick(f,w,false,0,false);
+    load.set(false,false);
+  }
+  put(w.bullet+0x7c,Vec3{});
+  tick(f,w,false,0,true);
+  assert(!f.storage_held(w.key) && mem.writes==0 && moves==0);
+  // The no-save candidate remains provisional until its timeout; the
+  // others must be discarded immediately.
+  if (why==RejectLegitimateLoad::NoSave)
+    for (int i=0;i<125;++i) tick(f,w,false,0,true);
+  expect_hud(f,false);
+}
+
 void test_live_contacts(usize index) {
   setup();
   HsStoreFeature f;
@@ -1513,6 +1681,16 @@ int main() {
   test_transition_probe();
   test_bad_sample();
   test_diagnostic_logging();
+  for (usize i=0;i<2;++i) {
+    test_legitimate_load_hss(i,false);
+    test_legitimate_load_hss(i,true);
+  }
+  for (auto why:{RejectLegitimateLoad::NoSave,RejectLegitimateLoad::NormalFlight,
+                 RejectLegitimateLoad::WrongPoint,RejectLegitimateLoad::Moved,
+                 RejectLegitimateLoad::Disabled,RejectLegitimateLoad::Scene,
+                 RejectLegitimateLoad::Restore,RejectLegitimateLoad::Timeout})
+    test_legitimate_load_rejection(why);
+  std::puts("test_hsstore: legitimate Load HSS save handshake, stale velocity, continuity and rejection tests passed");
   test_live_contacts(0);
   test_live_contacts(1);
   test_cancel_window();

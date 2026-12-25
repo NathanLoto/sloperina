@@ -143,6 +143,16 @@ class HsStoreFeature final : public app::Feature {
     bool cancel_sent = false;
   };
 
+  // A save-load interruption can leave an enabled, suppressed idle
+  // Bullet at Link's feet but with stale velocity. Never publish this
+  // provisional identity as held or as a carried capsule.
+  struct PendingLoadStorage {
+    game::HookshotStorageContinuity continuity{};
+    uptr link=0, scene=0;
+    u32 ticks=0;
+    bool saw_save=false;
+  };
+
   struct Track {
     uptr rec = 0;  // identity only, look it up again each frame
     game::HookshotStorage storage{};
@@ -159,6 +169,7 @@ class HsStoreFeature final : public app::Feature {
     u8 shot_states = 0;
     int shot_frames = 0;
     std::optional<LoadShot> load;
+    std::optional<PendingLoadStorage> pending_load_storage;
   };
 
   // Diagnostic state is separate from shot tracking and never modifies a live weapon.

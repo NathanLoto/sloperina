@@ -310,11 +310,25 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
   const u8 state = (*sample)[kRecState - kRecActive];
   bool history = previous > 0;
 
+  // Read the load flags only for an early interrupted shot or an existing
+  // provisional Load HSS candidate. No new queries during ordinary aim.
+  const bool early_load_end=w.shot_on && !active && state==0 &&
+      (*sample)[kRecReady-kRecActive]==0 && (w.shot_states&~3u)==0 &&
+      !w.shot_used && !w.shot_forced && !w.load;
+  std::optional<bool> loading_banc,loading_save;
+  if (env.build->revision==65536 && (early_load_end || w.pending_load_storage)) {
+    if (const auto gd=game::active_gamedata()) {
+      loading_banc=gd->get_bool(game::field::kIsLoadingBanc.hash);
+      loading_save=gd->get_bool(murmur3("System_IsSaveLoading"));
+    }
+  }
+
   if (active && !w.last_active) {  // a shot starts
     const bool potentially_carried=carried_storage(i);
     if (potentially_carried)
       platform::log_printf("HSS carry: %s shot; discard retained geometry, skip forced setup",name);
     retained_[i].reset();
+    w.pending_load_storage.reset();
     w.shot_on = true;
     w.shot_used = previous > 0;
     w.shot_forced = false;
@@ -362,6 +376,19 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
                            (w.shot_states & 1u) ? " 0" : "", (w.shot_states & 4u) ? " 2 (flew)" : "",
                            (w.shot_states & 8u) ? " 3 (pulled)" : "", (w.shot_states & 16u) ? " 4 (came back)" : "");
       w.shot_on = false;
+      // In a legitimate two-frame save reload the early shot is stopped
+      // before flight. It leaves the Bullet at Link's feet, enabled and
+      // suppressed, ready=0. Its old velocity can survive until unpause.
+      // Latch structural evidence only in the observed loading sequence.
+      if (early_load_end && (loading_banc==true || loading_save==true)) {
+        const uptr link=game::link_actor(),scene=game::current_scene(env);
+        const auto feet=link?env.read_opt<Vec3>(link+game::off::kActorPos):std::nullopt;
+        const auto candidate=game::read_hookshot_load_candidate(env,rec);
+        if (link && scene && feet && feet->bounded(game::kMaxWorldCoord) && candidate &&
+            dist_sq(candidate->pos,*feet)<=0.001f*0.001f) {
+          w.pending_load_storage=PendingLoadStorage{*candidate,link,scene,0,loading_save==true};
+        }
+      }
       if (w.load) {
         // Applying while active would overwrite a live flight. Commit once on the
         // falling edge, to this weapon even if both hookshot records exist.
@@ -379,14 +406,44 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
       }
     }
   }
+  // Keep the candidate separate from confirmed/carried storage. A load
+  // must really occur, then both loading flags must be clear. Match fresh
+  // controller identity and position throughout; never promote stale
+  // velocity, a normal reload, a different point or a later shot.
+  const game::HookshotStorageContinuity* continuity=storage_continuity(i);
+  bool load_can_confirm=false;
+  if (w.pending_load_storage) {
+    auto& p=*w.pending_load_storage;
+    if (loading_save==true) p.saw_save=true;
+    const auto live=game::read_hookshot_load_candidate(env,rec);
+    // Save flag followed the candidate by 13–14 frames in the real logs;
+    // allow up to 120 updates to see it, then bound the entire handshake.
+    if (++p.ticks>(p.saw_save?600u:120u) || active || state!=0 ||
+        p.link!=game::link_actor() || p.scene!=game::current_scene(env) ||
+        !live || live->rec!=p.continuity.rec || live->bullet!=p.continuity.bullet ||
+        dist_sq(live->pos,p.continuity.pos)>0.001f*0.001f) {
+      w.pending_load_storage.reset();
+    } else if (p.saw_save && loading_save==false && loading_banc==false) {
+      continuity=&p.continuity;
+      load_can_confirm=true;
+    }
+  }
   w.storage = (active || state != 0) ? game::HookshotStorage{}
-      : game::read_hookshot_storage(env, rec, history, false, storage_continuity(i));
+      : game::read_hookshot_storage(env, rec, history, false, continuity);
+  const bool load_confirmed=load_can_confirm && w.storage.state==game::HookshotStorage::Held &&
+      w.storage.pos && w.storage.bullet_identity==continuity->bullet &&
+      dist_sq(*w.storage.pos,continuity->pos)<=0.001f*0.001f;
+  if (w.pending_load_storage && w.storage.state==game::HookshotStorage::Empty)
+    w.storage.state=game::HookshotStorage::Unknown;
+  if (load_confirmed)
+    platform::log_printf("HSS load: %s confirmed after save reload at %.5f %.5f %.5f",name,
+        double(w.storage.pos->x),double(w.storage.pos->y),double(w.storage.pos->z));
   if (diagnostic_logging && show_status && w.storage.contact.value_or(false) && w.storage.pos) {
     if (!w.traced_contact || (*w.traced_contact - *w.storage.pos).len_sq() > 0.01f) {
       const Vec3 p = *w.storage.pos;
       platform::log_printf("HSS live: BEGIN %s at %.3f %.3f %.3f", name,
                            double(p.x), double(p.y), double(p.z));
-      (void)game::read_hookshot_storage(env, rec, history, true, storage_continuity(i));
+      (void)game::read_hookshot_storage(env, rec, history, true, continuity);
       platform::log_printf("HSS live: END");
       w.traced_contact = p;
     }
@@ -412,6 +469,9 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
         *w.storage.hookable ? "hookable" : "clank";
     platform::log_printf("HSS contact: %s %s", name, contact);
   }
+  // Do not invalidate the candidate pointer until all reads above finish.
+  // update_retained_storage publishes the genuine confirmed identity next.
+  if (load_confirmed) w.pending_load_storage.reset();
   w.last_active = active;
 }
 

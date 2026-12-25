@@ -1104,6 +1104,31 @@ HookshotRecordPresence hookshot_record_presence(const GameEnv& env,u32 key) noex
   return rec && mapped(env,*rec,kHookshotRecordSize,false)?P::Present:P::Unknown;
 }
 
+std::optional<HookshotStorageContinuity> read_hookshot_load_candidate(
+    const GameEnv& env, uptr rec) noexcept {
+  if (!env || !rec || env.build->revision!=65536 || !env.build->hs_vt_bullet)
+    return std::nullopt;
+  const auto active=env.read_opt<u8>(rec+hsoff::kRecActive);
+  const auto state=env.read_opt<u8>(rec+hsoff::kRecState);
+  const auto flags=env.read_opt<u8>(rec+rec_off::kFlags);
+  if (active!=0 || state!=0 || !flags || !(*flags&rec_off::kStorageBit))
+    return std::nullopt;
+  const uptr hook=linked_actor(env,rec+rec_off::kHookLink);
+  uptr body=0;
+  const uptr bullet=hook?find_bullet(env,hook,body,false):0;
+  if (!bullet) return std::nullopt;
+  const auto enabled=env.read_opt<u32>(bullet+bullet_off::kEnabledFlags);
+  const auto mode=env.read_opt<u32>(bullet+bullet_off::kMode);
+  if (!enabled || !(*enabled&1u) || mode!=kBulletModeHook ||
+      !body_is_suppressed(env,body)) return std::nullopt;
+  const auto pose=env.read_opt<HookshotBulletPose>(bullet+bullet_off::kCurrMotion);
+  if (!pose || !pose->pos.bounded(kMaxWorldCoord) || !vec_finite(pose->vel))
+    return std::nullopt;
+  // The velocity may still be stale here. This is not a storage verdict,
+  // never reads contacts, and is only used during a save-load handshake.
+  return HookshotStorageContinuity{rec,bullet,pose->pos};
+}
+
 HookshotStorage read_hookshot_storage(const GameEnv& env, uptr rec, bool history, bool trace,
     const HookshotStorageContinuity* continuity) noexcept {
   constexpr HookshotStorage unknown{.state = HookshotStorage::Unknown};
