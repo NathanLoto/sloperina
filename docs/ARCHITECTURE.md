@@ -264,7 +264,7 @@ tests/                            # Real C++23 host unit tests (16 suites linkin
 ├── test_core.cpp
 ├── test_fs_adapter.cpp
 ├── test_gamepatch.cpp
-├── test_hss_native_diag.cpp
+├── test_hss_native_predictor.cpp
 ├── test_hsstore.cpp
 ├── test_lang.cpp
 ├── test_memfile.cpp

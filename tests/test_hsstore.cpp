@@ -1286,7 +1286,7 @@ void test_aiming_and_body() {
   mem.fail_read=data; assert(!read_hookshot_body(active_env(),w.key)); mem.fail_read=0;
   assert(mem.writes==0);
   const auto* toggle=action(f,"show hookshot hitbox","scene interaction");
-  assert(toggle && !toggle->read()); toggle->write(true); assert(f.show_hookshot_body);
+  assert(toggle && !toggle->read()); toggle->write(true); assert(f.show_hookshot_hitbox);
 
   // Capture actual geometry before the scene is replaced. Use a mock camera
   // with the old point visible and a Link position far beyond the old 40m limit.
@@ -1443,7 +1443,7 @@ void test_native_initialization() {
   put<u8>(w.rec+kRecActive,0);
   // No record plus no aim is now an actionable idle label, not "no record".
   put<u32>(ai+0x2C,0);
-  HsStoreFeature f; f.aim_diagnostic=true; f.show_status=false;
+  HsStoreFeature f; f.show_predictor=true; f.show_status=false;
   f.on_frame(false);
   static render::UiFrame ui; f.on_ui_frame(ui);
   assert(ui.hss.aim=="HSS aim: aim hookshot");
@@ -1486,7 +1486,7 @@ void test_aim_weapon_ownership() {
   put<i32>(objects+0x1c,1);
   put<i32>(objects+0x28+0x1c,0);
   assert(hookshot_record_presence(active_env(),kLongshotKey)==HookshotRecordPresence::Present);
-  HsStoreFeature f; f.aim_diagnostic=true;
+  HsStoreFeature f; f.show_predictor=true;
   static render::UiFrame ui;
   auto& input=platform::npad_input().arbitrator();
   input={};
@@ -1548,7 +1548,7 @@ void test_aim_pause_bridge() {
   std::puts("test_hsstore: pause result bridge, same-frame reopen, movement, identity and timeout");
 }
 
-void test_aim_diagnostic() {
+void test_aim_predictor() {
   setup();
   HsStoreFeature f;
   const auto w = weapon(1);
@@ -1560,7 +1560,7 @@ void test_aim_diagnostic() {
   put(w.query + 0x58, dir);
   put<u32>(w.query + 0xD0, 0x12345678u);
   mem.writes = 0;
-  auto sample = read_hookshot_aim(env, w.key);
+  auto sample = read_hookshot_aim(env, w.key, true);
   assert(sample && sample->rec == w.rec && sample->ready == 1 && sample->active == 0);
   assert(dist_sq(sample->target, kAim) == 0 && dist_sq(sample->direction, dir) == 0);
   assert(sample->cached_target && dist_sq(*sample->cached_target, kAfter) == 0);
@@ -1568,20 +1568,24 @@ void test_aim_diagnostic() {
   assert(sample->bullet_enabled == 0 && !sample->bullet_contact && !sample->bullet_hookable);
   assert(mem.writes == 0);
   mem.fail_read = w.rec + 0x58;
-  assert(!read_hookshot_aim(env, w.key));
+  const auto unreadable_dump = read_hookshot_aim(env, w.key, true);
+  assert(unreadable_dump && !unreadable_dump->record_words);
+  const auto quiet_sample = read_hookshot_aim(env, w.key);
+  assert(quiet_sample && quiet_sample->rec == w.rec && quiet_sample->native_bullet == sample->native_bullet);
+  assert(!quiet_sample->record_words && !quiet_sample->query && !quiet_sample->cached_target && !quiet_sample->bullet_enabled);
   mem.fail_read = w.query + 0x4C;
-  sample = read_hookshot_aim(env, w.key);
+  sample = read_hookshot_aim(env, w.key, true);
   assert(sample && !sample->query);
   mem.fail_read = 0;
   assert(mem.writes == 0);
 
-  // Diagnostic is opt-in, independent of the existing HUD and force toggles.
+  // Predictor is opt-in, independent of the existing HUD and force toggles.
   static render::UiFrame ui;
   f.show_status = false;
   f.on_frame(false);
   f.on_ui_frame(ui);
   assert(ui.hss.aim.empty() && !ui.has_panels());
-  assert(!f.aim_diagnostic);
+  assert(!f.show_predictor);
   assert(!action(f,"HSS native overlap test","scene interaction"));
   const auto* coords_toggle=action(f,"show predicted coordinates","scene interaction");
   assert(coords_toggle && !coords_toggle->read());
@@ -1622,7 +1626,7 @@ void test_aim_diagnostic() {
   f.on_frame(true);
   f.on_ui_frame(ui);
   assert(ui.hss.aim == "HSS aim: paused");
-  f.aim_diagnostic = false;
+  f.show_predictor = false;
   f.on_frame(false);
   f.on_ui_frame(ui);
   assert(ui.hss.aim.empty() && !ui.has_panels());
@@ -1704,7 +1708,7 @@ int main() {
   test_native_initialization();
   test_aim_weapon_ownership();
   test_aim_pause_bridge();
-  test_aim_diagnostic();
+  test_aim_predictor();
   test_aim_estimate();
   test_two_bone_estimate();
   test_refined_release_pose();

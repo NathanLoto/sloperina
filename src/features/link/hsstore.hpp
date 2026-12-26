@@ -117,10 +117,10 @@ class HsStoreFeature final : public app::Feature {
   void sync_storage_state(u32 weapon_key, bool stored) noexcept;
 
   bool show_overlay = false;
-  bool show_hookshot_body = false;
+  bool show_hookshot_hitbox = false;
   bool show_status = false;
   bool show_status_coordinates = false;
-  bool aim_diagnostic = false;
+  bool show_predictor = false;
   bool show_aim_coordinates = false;
   bool show_aim_confidence = false;
   // Session-only: do not persist verbose investigation logs.
@@ -172,7 +172,7 @@ class HsStoreFeature final : public app::Feature {
     std::optional<PendingLoadStorage> pending_load_storage;
   };
 
-  // Diagnostic state is separate from shot tracking and never modifies a live weapon.
+  // Aim prediction state is separate from shot tracking and never modifies a live weapon.
   struct AimFrame {
     u32 frame = 0;
     game::LinkState link_state{};
@@ -197,9 +197,9 @@ class HsStoreFeature final : public app::Feature {
   u32 aim_ticks_ = 0;
   bool aim_inventory_ = false;
   std::array<bool, 2> aim_finished_{};
-  std::array<std::optional<Vec3>, 2> aim_released_estimate_{};
-  struct AimActual { Vec3 center; game::HssCapsuleGeometry geometry; u32 frame; };
-  std::optional<AimActual> aim_actual_{};
+  std::array<std::optional<Vec3>, 2> shot_release_estimate_{};
+  struct StoredPointCheck { Vec3 center; game::HssCapsuleGeometry geometry; u32 frame; };
+  std::optional<StoredPointCheck> stored_point_check_{};
   std::optional<Vec3> aim_marker_{};
   std::optional<game::HssCapsuleGeometry> aim_capsule_{};
   game::HssAimContact aim_prediction_ = game::HssAimContact::Unknown;
@@ -208,8 +208,8 @@ class HsStoreFeature final : public app::Feature {
   bool aim_frozen_=false;
   // A pause freezes the last completed display, not an in-flight query.
   void clear_aim_display() noexcept;
-  void aim_probe_frame(bool menu_open) noexcept;
-  void aim_probe_after_frame() noexcept;
+  void update_aim_prediction(bool menu_open) noexcept;
+  void log_completed_aim_shot() noexcept;
   void trace_aim_frame(const AimFrame& f, const char* phase,
                        std::optional<usize> only = std::nullopt,
                        bool pre_release = false) noexcept;

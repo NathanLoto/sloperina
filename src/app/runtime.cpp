@@ -30,7 +30,7 @@
 #include "game/camera.hpp"
 #include "game/env.hpp"
 #include "game/game_patch.hpp"
-#include "game/hss_native_diag.hpp"
+#include "game/hss_native_predictor.hpp"
 #include "game/gamedata.hpp"
 #include "game/link.hpp"
 #include "game/nav_state.hpp"
@@ -1049,7 +1049,7 @@ __attribute__((used)) void ootgz_module_init() {
       reinterpret_cast<gz::uptr>(&ootgz_frame_entry);
   gz::platform::log_raw(build->version);
   gz::platform::log_raw("frame hook installed");
-  gz::game::init_hss_native_diag(gz::game::active_env());
+  gz::game::init_hss_predictor(gz::game::active_env());
   auto& trail = gz::features::trail_feature();  // before the hooks, as its checks are logged
   if (const char* terr = trail.on_module_init(main_base))
     gz::platform::log_raw(terr);

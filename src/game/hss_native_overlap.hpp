@@ -61,7 +61,7 @@ struct HssOverlapRequest {
   Vec3 center{};
   f32 radius = 0, length = 0;
   u32 frame = 0;
-  bool actual = false; // compare against the confirmed stored point, not an aim prediction
+  bool verify_stored_point = false; // compare against the confirmed stored point, not an aim prediction
   f32 aim_uncertainty = 0; // metres, including allowed cached-centre drift; 0 for exact points
   HssAimCadence aim_cadence = HssAimCadence::Steady; // AIM only, never a geometry parameter
   f32 aim_lead=0; // one-frame extrapolation distance, metres (diagnostic/freshness only)
@@ -86,11 +86,11 @@ inline constexpr f32 hss_ordered_aim_uncertainty(f32 sin_pitch) noexcept {
 // per world even if an aim probe ran in the preceding frame.
 constexpr bool hss_overlap_due(const HssOverlapRequest& req, u32 frame, u32 last_aim,
                                u32 last_actual,u32 aim_interval=3u) noexcept {
-  return frame-req.frame <= (req.actual ? 20u : 2u) &&
-    (req.actual ? last_actual != req.frame : frame-last_aim >= aim_interval);
+  return frame-req.frame <= (req.verify_stored_point ? 20u : 2u) &&
+    (req.verify_stored_point ? last_actual != req.frame : frame-last_aim >= aim_interval);
 }
 
-// V18 demonstrated that even one target body's shape traversal can place
+// Even one target body's shape traversal can place
 // a hookable processed pair first while the private list ends with clank.
 // Treat mixed materials as explicitly inconclusive; keep the real
 // post-storage classifier independent.
@@ -120,8 +120,8 @@ constexpr HssAimContact hss_classify_materials(std::span<const HssMaterialHit> h
 // a surface. Do not use the larger shape to predict a genuine contact.
 inline constexpr f32 kHssMissGuardRadius=0.04f;
 enum class HssMissGuard : u8 { NotRun, Clear, NearSurface, Unresolved };
-constexpr HssAimContact hss_guard_miss(HssAimContact nominal,HssMissGuard guard,bool actual) noexcept {
-  if (actual || nominal!=HssAimContact::Miss) return nominal;
+constexpr HssAimContact hss_guard_miss(HssAimContact nominal,HssMissGuard guard,bool verify_stored_point) noexcept {
+  if (verify_stored_point || nominal!=HssAimContact::Miss) return nominal;
   if (guard==HssMissGuard::Clear) return HssAimContact::Miss;
   if (guard==HssMissGuard::NearSurface) return HssAimContact::Near;
   return HssAimContact::Unknown;

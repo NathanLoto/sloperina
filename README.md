@@ -31,7 +31,7 @@ goes back. As in gz, every control can be rebound in **settings > rebind command
 - **link**: health, heart containers, rupees, age and reload map; position, speed and map; what Link wears (equips).
 - **hookshot storage**: force Load HSS without reloading a save, inspect held storage and contact,
   predict standard Hookshot storage before firing (experimental, 1.0.0), and view the hookshot capsule.
-  See [Hookshot storage tools](docs/LOAD-HSS.md).
+  See [Hookshot storage tools](docs/HOOKSHOT-STORAGE.md).
 - **warps**: any map and spawn point, at once, with the game's own fade.
 - **scene**: the map's air walls drawn over the game (collision); where Link voids out; reload the map.
 - **cheats**: infinite health, rupees, magic and ammo; 2x movement speed.

@@ -272,7 +272,7 @@ struct HssOrderedPipelineResult {
 
 // An estimate may use the native ordered winner only for a complete
 // pipeline result. Misses additionally require the nearby-surface guard.
-// Never fall back to the legacy unordered result on a refused ordered call.
+// Never substitute an unordered result when contact ordering cannot be verified.
 inline HssAimContact hss_ordered_aim_outcome(
     const std::optional<HssOrderedPipelineResult>& result,HssMissGuard guard,
     f32 uncertainty=0) noexcept {
@@ -302,7 +302,7 @@ struct HssOrderedWorkspace {
 // Conservative check on the observed writable stack mapping. It only
 // bounds remaining mapped bytes, not native code's maximum stack depth.
 inline constexpr usize kHssStackReserve=64*1024;
-inline std::optional<usize> hss_shadow_stack_headroom(
+inline std::optional<usize> hss_query_stack_headroom(
     const platform::Region& region,uptr marker) noexcept {
   // Horizon type 0xb denotes stack memory. Don't treat a large heap
   // mapping as proof of available stack.
@@ -415,7 +415,7 @@ HssOrderedPipelineResult hss_run_ordered_pipeline(
   return out;
 }
 
-// Native route adapter, only armed by explicit shadow opt-in. Source geometry is
+// Native route adapter, used by the native HSS predictor. Source geometry is
 // verified by the caller against the live capsule and request. Do not
 // run for unknown/moving targets or enemy-specific actor logic.
 using HssTargetShapeAccessor=uptr(*)(uptr) noexcept;
@@ -470,7 +470,7 @@ inline std::optional<HssPipelineTarget> hss_read_ordered_target(
   return HssPipelineTarget{*target,*ref,actor};
 }
 
-// Complete native binding entry, called only by the opt-in shadow.
+// Complete native binding entry, shared by the predictor and exact-point diagnostics.
 // It is only valid for the verified
 // 1.0.0 executable, synchronized world 0 query thread, an immutable
 // proposed point, and a freshly captured native filter binding. World
@@ -478,12 +478,12 @@ inline std::optional<HssPipelineTarget> hss_read_ordered_target(
 inline HssOrderedPipelineResult hss_run_bound_ordered_pipeline(
     platform::IMemory& mem,uptr base,uptr world,const HssFilterBinding& binding,
     const std::array<u8,0x38>& live,const HssOverlapRequest& req,
-    HssOrderedWorkspace& scratch,bool allow_estimate=false) noexcept {
+    HssOrderedWorkspace& scratch) noexcept {
   HssOrderedPipelineResult out{};
   const auto reject=[&](HssPipelineGate gate) {
     out.status=HssPipelineStatus::BindingFailed; out.gate=gate; return out;
   };
-  if (!base || !world || (!req.actual && !allow_estimate)) return reject(HssPipelineGate::Request);
+  if (!base || !world) return reject(HssPipelineGate::Request);
   const auto source=hss_read_ordered_source(mem,base,binding.bullet,req);
   if (!source) return reject(HssPipelineGate::Source);
   const auto route=hss_read_ordered_route(mem,binding.bullet,binding.set);

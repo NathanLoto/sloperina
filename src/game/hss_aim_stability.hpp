@@ -18,8 +18,7 @@ constexpr bool hss_sampled_aim(HssAimContact c) noexcept {
       c==HssAimContact::SampledHookable;
 }
 // The main HUD reports the central outcome, independent of confidence.
-// The legacy ray predictor's Near means something different: only use
-// this mapping for the native ordered result.
+// Near results retain the nominal contact, but have lower confidence.
 constexpr HssAimContact hss_ordered_aim_nominal(HssAimContact c) noexcept {
   switch(c) {
     case HssAimContact::Hookable:
@@ -179,7 +178,7 @@ struct HssAimStability {
   std::optional<Vec3> prepare(const HssOverlapRequest& req,uptr bullet_id,uptr world_id,
       u32 identity_epoch,u32 request_generation,HssAimContact guarded) noexcept {
     const auto n=hss_uncertain_nominal(guarded);
-    if (req.actual || !hss_aim_sample_offsets(req.aim_cadence) || !req.valid() || !bullet_id || !world_id ||
+    if (req.verify_stored_point || !hss_aim_sample_offsets(req.aim_cadence) || !req.valid() || !bullet_id || !world_id ||
         n==HssAimContact::Unknown || req.aim_uncertainty<=0) {
       reset(); return std::nullopt;
     }

@@ -10,7 +10,7 @@
 #include "fakes/fake_log.hpp"
 #include "game/builds.hpp"
 #include "game/env.hpp"
-#include "game/hss_native_diag.hpp"
+#include "game/hss_native_predictor.hpp"
 #include "game/hss_native_broadphase.hpp"
 #include "game/hss_native_body_query.hpp"
 #include "game/hss_native_narrow.hpp"
@@ -196,7 +196,7 @@ void test_private_overlap() {
   assert(!hss_overlap_due(req,100,98,~0u));
   assert(!hss_overlap_due(req,100,99,~0u));
   assert(!hss_overlap_due(req,103,70,~0u));
-  req.actual=true;
+  req.verify_stored_point=true;
   assert(hss_overlap_due(req,100,99,~0u));
   assert(hss_overlap_due(req,100,99,~0u,kHssOrderedAimInterval));
   assert(hss_overlap_due(req,120,99,~0u));
@@ -713,10 +713,10 @@ void test_adaptive_aim() {
     assert(hss_overlap_due(req,100,100-interval,~0u,interval));
     assert(!hss_overlap_due(req,100,100,~0u,interval));
     assert(!hss_overlap_due(req,103,90,~0u,interval)); // stale request still refused
-    req.actual=true;
+    req.verify_stored_point=true;
     assert(hss_overlap_due(req,100,100,~0u,interval)); // actual point unchanged
     assert(!hss_overlap_due(req,101,100,100,interval));
-    req.actual=false;
+    req.verify_stored_point=false;
   }
   std::puts("hss adaptive aim: fixed labels, confidence fallback, hysteresis, rates, freshness and exact request priority passed");
 }
@@ -774,7 +774,7 @@ void test_aim_stability() {
   assert(!probe(A::NearClank,2)); assert(!window.valid);
   q.aim_cadence=HssAimCadence::Steady; q.frame+=6;
   assert(probe(A::NearClank,2)); window.record(q.frame,A::Clank);
-  q.actual=true; q.frame+=6;
+  q.verify_stored_point=true; q.frame+=6;
   assert(!probe(A::NearClank,2)); assert(!window.valid);
   std::puts("hss aim stability: six-point rolling consensus, drift, generation, expiry and refusal passed");
 }
@@ -915,11 +915,11 @@ void test_ordered_pipeline() {
   narrow_mock=NarrowMock::Inline; fake_native_return={body_data,1,16};
   r=run(); assert(r.status==S::Complete && r.pairs==3 && r.selected && r.selected->target_key==201);
   const platform::Region stack{0x100000,0x20000,platform::MemPerm::ReadWrite,0xb};
-  assert(hss_shadow_stack_headroom(stack,0x110000)==kHssStackReserve);
-  assert(!hss_shadow_stack_headroom(stack,0x120000));
-  assert(!hss_shadow_stack_headroom(stack,0xfffff));
-  auto other=stack; other.type=5; assert(!hss_shadow_stack_headroom(other,0x110000));
-  auto ro=stack; ro.perm=platform::MemPerm::Read; assert(!hss_shadow_stack_headroom(ro,0x110000));
+  assert(hss_query_stack_headroom(stack,0x110000)==kHssStackReserve);
+  assert(!hss_query_stack_headroom(stack,0x120000));
+  assert(!hss_query_stack_headroom(stack,0xfffff));
+  auto other=stack; other.type=5; assert(!hss_query_stack_headroom(other,0x110000));
+  auto ro=stack; ro.perm=platform::MemPerm::Read; assert(!hss_query_stack_headroom(ro,0x110000));
   std::puts("hss ordered pipeline: dual list/body order, tie and fraction sorting, winning material, actor deferral, all-or-nothing failures passed");
 }
 
@@ -1012,13 +1012,13 @@ int main() {
   test::fake_log().printed = &printed;
   // Incompatible second site => both slots remain off.
   mem.corrupt = true;
-  init_hss_native_diag(env);
-  hss_native_watch(env, 0x111000, 0x222000, 1);
+  init_hss_predictor(env);
+  hss_predictor_watch(env, 0x111000, 0x222000, 1);
   assert(rejected && !mem.fn[0] && !mem.fn[1]);
   mem.corrupt = false;
-  init_hss_native_diag(env);
+  init_hss_predictor(env);
   assert(ready);
-  hss_native_watch(env, 0x111000, 0x222000, 2);
+  hss_predictor_watch(env, 0x111000, 0x222000, 2);
   assert(mem.fn[0] && mem.fn[1]);
   const auto query = reinterpret_cast<void(*)(uptr,uptr) noexcept>(mem.fn[0]);
   const auto closest = reinterpret_cast<void(*)(uptr,uptr,uptr) noexcept>(mem.fn[1]);
@@ -1046,7 +1046,7 @@ int main() {
   narrow[1] = 0x333000; // unrelated contact set
   query(sp, 0x456000);
   observe(0x333000);
-  hss_native_watch(env, 0x111000, 0x222000, 3);
+  hss_predictor_watch(env, 0x111000, 0x222000, 3);
   assert(captured == 0);
   narrow[1] = 0x222000;
   std::array<f32, 3> start{1, 2, 3}, end{1, 2, 3};
@@ -1062,27 +1062,27 @@ int main() {
   set_frame(0x8ec, i32{1});
   set_frame(0x900, reinterpret_cast<uptr>(hit.data()));
   // Quiet by default: real observer callbacks still run and remain armed,
-  // but draining their passive samples must not print the raw diagnostics.
-  query(sp, 0x456000);
-  hss_native_watch(env, 0x111000, 0x222000, 3);
+  // but passive samples are not queued. Flood the callback without draining;
+  // the first verbose sample must still fit in the queue.
+  for (int i = 0; i < 30; ++i) query(sp, 0x456000);
   assert(captured == 0 && raw == 0 && mem.fn[0] && mem.fn[1]);
-  hss_native_set_diagnostic_logging(true);
+  hss_predictor_set_diagnostic_logging(true);
   query(sp, 0x456000);
   set_collector(0, uptr{0x777000});
   observe(Memory::world); // unrecognized collector
   set_collector(0, uptr{base + 0x4bed5e0});
   observe(Memory::world);
   observe(Memory::world); // rate limit
-  hss_native_watch(env, 0x111000, 0x222000, 4);
+  hss_predictor_watch(env, 0x111000, 0x222000, 4);
   assert(captured == 2 && raw == 1 && geometry && raw_values && exact_caller && endpoints && world_hit);
   // Repeated identical native hits are suppressed, and queue remains bounded.
   for (int i = 0; i < 26; ++i) query(sp, 0x456000);
-  hss_native_watch(env, 0x111000, 0x222000, 65);
+  hss_predictor_watch(env, 0x111000, 0x222000, 65);
   assert(captured == 2 && raw == 1 && saw_dropped && repeated);
   // A different target and empty collectors must still be observed.
   set_frame(0x8ec, i32{0});
   query(sp, 0x789000);
-  hss_native_watch(env, 0x111000, 0x222000, 65);
+  hss_predictor_watch(env, 0x111000, 0x222000, 65);
   assert(captured == 3 && raw == 1);
   alignas(16) std::array<u8, 0x140> records{};
   set_collector(0, uptr{base + 0x4bed590});
@@ -1090,16 +1090,16 @@ int main() {
   set_collector(0xc8, u32{2});
   set_collector(0xcc, u32{0x80000002});
   observe(Memory::world);
-  hss_native_watch(env, 0x111000, 0x222000, 66);
+  hss_predictor_watch(env, 0x111000, 0x222000, 66);
   assert(captured == 4 && world_all);
-  hss_native_set_diagnostic_logging(false);
+  hss_predictor_set_diagnostic_logging(false);
   query(sp, 0xabc000);
-  hss_native_watch(env, 0x111000, 0x222000, 67);
+  hss_predictor_watch(env, 0x111000, 0x222000, 67);
   assert(captured == 4 && mem.fn[0] && mem.fn[1]);
-  hss_native_watch(env, 0, 0, 67);
+  hss_predictor_watch(env, 0, 0, 67);
   assert(!mem.fn[0] && !mem.fn[1]);
   observe(Memory::world); // callback in flight when disabled
-  hss_native_watch(env, 0, 0, 68);
+  hss_predictor_watch(env, 0, 0, 68);
   assert(captured == 4);
   test::fake_log().printed = nullptr;
   std::puts("hss native diagnostic: quiet/verbose observers, geometry, world query, filtering, deduplication, bounded queue, disarm passed");

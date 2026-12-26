@@ -1,4 +1,4 @@
-#include "game/hss_native_diag.hpp"
+#include "game/hss_native_predictor.hpp"
 
 #include <array>
 #include <atomic>
@@ -45,16 +45,14 @@ struct Event {
   bool all_truncated=false;
   HssMissGuard miss_guard=HssMissGuard::NotRun;
   u32 guard_count=0;
-  f32 aim_uncertainty=0;
-  HssAimCadence aim_cadence=HssAimCadence::Steady;
-  f32 aim_lead=0;
+  HssOverlapRequest request{};  // populated only for prediction/verification events
   uptr hook_body=0,hook_actor=0,link_actor=0,bullet=0;
   u32 epoch=0;
   std::array<HssMaterialHit,kHssAllCapacity> materials{};
   std::array<u32,kHssAllCapacity> wrapper_types{};
   std::array<std::array<u32,4>,kHssAllCapacity> material_words{};
   // Copied selector result only: no native body or shape pointers.
-  std::optional<HssOrderedPipelineResult> ordered_shadow{};
+  std::optional<HssOrderedPipelineResult> ordered_result{};
   HssAimStabilityResult aim_stability{};
   u32 stability_generation=0;
 
@@ -79,34 +77,30 @@ std::array<std::atomic<u32>, 2> calls{}, matched{};
 std::atomic<u32> dropped{0}, sampled_frame{0};
 std::atomic<bool> overlap_abi_ready{false}, material_abi_ready{false}, overlap_requested{false};
 std::atomic_flag request_lock = ATOMIC_FLAG_INIT, overlap_running = ATOMIC_FLAG_INIT;
-#if (defined(HSS_ORDERED_SHADOW) || defined(HSS_ORDERED_AIM)) && defined(__aarch64__)
-std::atomic<bool> ordered_shadow_faulted{false};
+#if defined(__aarch64__)
+std::atomic<bool> ordered_query_faulted{false};
 // Only accessed while overlap_running is held. BSS, not native
 // callback stack, and no initialized collector is moved.
 constinit HssOrderedWorkspace ordered_workspace{};
-#if defined(HSS_ORDERED_AIM)
 constinit HssAimStability aim_stability{};
 // Only accessed while overlap_running is held, just like ordered_cache.
 struct AimAttempt { u32 frame=0, generation=0, epoch=0; };
 std::optional<AimAttempt> last_aim_attempt{};
-#endif
-struct OrderedShadowCache {
+struct OrderedQueryCache {
   u32 frame=~0u,epoch=~0u;
-  bool actual=false;
+  bool verify_stored_point=false;
   Vec3 center{};
   std::optional<HssOrderedPipelineResult> value{};
 } ordered_cache{};
 
 #endif
 HssOverlapRequest overlap_request{};
-#if defined(HSS_ORDERED_AIM)
 std::atomic<u32> stability_generation{0};
 // Main-thread request history; the callback receives cadence by value.
 HssAimMotionTracker aim_motion{};
 // Protected by request_lock, just like overlap_request. Do not label
 // a copy of the prior request with a newly incremented generation.
 u32 overlap_request_generation=0;
-#endif
 std::array<std::atomic<u32>, 2> last_overlap_frame{};
 std::array<std::atomic<u32>, 2> last_actual_frame{~0u,~0u};
 std::atomic<u32> overlap_calls{0}, overlap_completed{0}, overlap_failed{0};
@@ -117,7 +111,7 @@ static_assert(std::atomic<u32>::is_always_lock_free);
 std::array<uptr, 2> slots{};
 bool installed = false;
 bool armed = false;
-bool diagnostic_logging = false;
+std::atomic<bool> diagnostic_logging{false};  // read by native physics callbacks
 u32 last_summary = 0;
 u32 suppressed = 0, limited = 0;
 u32 budget_frame = 0, budget_used = 0;
@@ -141,13 +135,11 @@ struct AimResult {
   f32 lead=0;
 };
 std::optional<AimResult> last_aim_result;
-#if defined(HSS_ORDERED_AIM)
 struct AimFreshStats {
   u32 frames=0, missing=0, identity=0, spatial=0, spatial_lead=0,
       accepted=0, accepted_lead=0, unknown=0;
 };
 AimFreshStats aim_fresh_stats{};
-#endif
 constexpr u32 kHssMaterialLookup=0x484540u;
 using MaterialLookup=uptr(*)(uptr,const u32*) noexcept;
 
@@ -228,6 +220,7 @@ void observe_geometry(uptr sp, uptr target) noexcept {
     }
     filter_lock.clear(std::memory_order_release);
   }
+  if (!diagnostic_logging.load(std::memory_order_relaxed)) return;
   auto* e = reserve(0, set, weapon);
   if (!e) return;
   e->target = target;
@@ -269,7 +262,8 @@ void observe_geometry(uptr sp, uptr target) noexcept {
   publish();
 }
 
-// Diagnostic-only independent overlap. The callback runs synchronously in
+// Independent overlap, also used for the nearby-surface confidence check.
+// The callback runs synchronously in
 // the existing world wrapper BEFORE the game releases its lock. All inputs
 // other than the still-live original filter context are private stack data.
 // Resolve a private world's record while still under the native physics
@@ -374,23 +368,19 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
       !watched[1].load(std::memory_order_acquire)) return;
   if (request_lock.test_and_set(std::memory_order_acquire)) return;
   const auto req = overlap_request;
-#if defined(HSS_ORDERED_AIM) && defined(__aarch64__)
+#if defined(__aarch64__)
   const u32 generation=overlap_request_generation;
 #endif
   request_lock.clear(std::memory_order_release);
-#if defined(HSS_ORDERED_AIM) && defined(__aarch64__)
+#if defined(__aarch64__)
   if (generation!=stability_generation.load(std::memory_order_acquire)) return;
 #endif
-  if (frame - req.frame > (req.actual ? 20u : 2u) || !req.valid()) return;
+  if (frame - req.frame > (req.verify_stored_point ? 20u : 2u) || !req.valid()) return;
   if (overlap_running.test_and_set(std::memory_order_acquire)) return;
   struct Unlock { ~Unlock() { overlap_running.clear(std::memory_order_release); } } unlock;
   if (!overlap_requested.load(std::memory_order_acquire)) return;
   const u32 last = last_overlap_frame[index].load(std::memory_order_relaxed);
-#if defined(HSS_ORDERED_AIM)
   const u32 aim_interval=hss_aim_interval(req.aim_cadence);
-#else
-  constexpr u32 aim_interval=3;
-#endif
   if (!hss_overlap_due(req,frame,last,last_actual_frame[index].load(std::memory_order_relaxed),aim_interval)) return;
   // The live world vtable was validated on the main thread; recheck this
   // exact object's method before invoking it in the locked frame.
@@ -404,32 +394,26 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
     const auto result = hss_run_private_overlap(
         reinterpret_cast<HssCapsuleCtor>(base+kHssCapsuleCtor),
         reinterpret_cast<HssWorldClosest>(base+kHssWorldClosest),world,
-        base+kHssCapsuleVt,base+kHssClosestVt,q,req,0.0f,context,context?base+kHssAllVt:0);
+        base+kHssCapsuleVt,base+kHssClosestVt,q,req,0.0f,context,base+kHssAllVt);
     if (result.status == HssOverlapResult::Status::Incompatible) return result;
     overlap_calls.fetch_add(1,std::memory_order_relaxed);
-    if (context) filter_calls.fetch_add(1,std::memory_order_relaxed);
+    filter_calls.fetch_add(1,std::memory_order_relaxed);
     if (result.status == HssOverlapResult::Status::Complete)
       overlap_completed.fetch_add(1,std::memory_order_relaxed);
     else {
       overlap_failed.fetch_add(1,std::memory_order_relaxed);
       overlap_abi_ready.store(false,std::memory_order_release);
     }
-    // The same native ordered query serves exact-point verification and
-    // the explicit ordered-aim build. Default builds keep legacy behavior.
-    // Both modes run on the existing synchronized query callback.
-    std::optional<HssOrderedPipelineResult> shadow{};
-#if (defined(HSS_ORDERED_SHADOW) || defined(HSS_ORDERED_AIM)) && defined(__aarch64__)
-#if defined(HSS_ORDERED_AIM)
-    constexpr bool allow_estimate=true;
-#else
-    constexpr bool allow_estimate=false;
-#endif
+    // Use the same native ordered query for aiming and exact-point diagnostics.
+    // Both run inside the existing synchronized physics callback.
+    std::optional<HssOrderedPipelineResult> ordered{};
+#if defined(__aarch64__)
     const bool cached=ordered_cache.frame==req.frame && ordered_cache.epoch==verified_epoch &&
-        ordered_cache.actual==req.actual && dist_sq(ordered_cache.center,req.center)==0 &&
+        ordered_cache.verify_stored_point==req.verify_stored_point && dist_sq(ordered_cache.center,req.center)==0 &&
         ordered_cache.value.has_value();
-    if ((req.actual || allow_estimate) && context && result.status==HssOverlapResult::Status::Complete &&
+    if (result.status==HssOverlapResult::Status::Complete &&
         material_abi_ready.load(std::memory_order_acquire) &&
-        (!ordered_shadow_faulted.load(std::memory_order_acquire) || cached) &&
+        (!ordered_query_faulted.load(std::memory_order_acquire) || cached) &&
         verified_epoch==filter_epoch.load(std::memory_order_acquire) &&
         verified.matches(q,watched_bullet.load(std::memory_order_acquire),
             watched[1].load(std::memory_order_acquire))) {
@@ -437,44 +421,38 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
       // result, never retry the native call for the same frame/epoch.
       if (!cached) {
         ordered_cache.frame=req.frame; ordered_cache.epoch=verified_epoch;
-        ordered_cache.actual=req.actual; ordered_cache.center=req.center;
+        ordered_cache.verify_stored_point=req.verify_stored_point; ordered_cache.center=req.center;
         HssOrderedPipelineResult r{};
         u8 stack_marker=0;
         const uptr mark=reinterpret_cast<uptr>(&stack_marker);
         const auto region=platform::region_at(mark);
-        const auto room=region?hss_shadow_stack_headroom(*region,mark):std::nullopt;
+        const auto room=region?hss_query_stack_headroom(*region,mark):std::nullopt;
         if (!room || *room<kHssStackReserve) {
           r.status=HssPipelineStatus::StackUnavailable;
           r.gate=room?HssPipelineGate::StackBudget:HssPipelineGate::StackRegion;
           r.stack_headroom=room.value_or(0);
         } else {
           platform::SafeMem mem{};
-          r=hss_run_bound_ordered_pipeline(mem,base,world,verified,q,req,ordered_workspace,allow_estimate);
+          r=hss_run_bound_ordered_pipeline(mem,base,world,verified,q,req,ordered_workspace);
           r.stack_headroom=*room;
         }
         ordered_cache.value=r;
       }
-      shadow=ordered_cache.value;
-      if (shadow->status==HssPipelineStatus::BodyQueryFailed ||
-          shadow->status==HssPipelineStatus::NarrowFailed ||
-          shadow->status==HssPipelineStatus::InvalidPair ||
-          shadow->gate==HssPipelineGate::IdentityChanged)
-        ordered_shadow_faulted.store(true,std::memory_order_release);
+      ordered=ordered_cache.value;
+      if (ordered->status==HssPipelineStatus::BodyQueryFailed ||
+          ordered->status==HssPipelineStatus::NarrowFailed ||
+          ordered->status==HssPipelineStatus::InvalidPair ||
+          ordered->gate==HssPipelineGate::IdentityChanged)
+        ordered_query_faulted.store(true,std::memory_order_release);
     }
 #endif
     auto* e=reserve(2, world,index);
     if (!e) return result;
-    e->ordered_shadow=shadow;
+    e->ordered_result=ordered;
     e->mode=static_cast<u32>(result.status);
-    e->caller=req.frame;
-    e->start={req.center.x,req.center.y,req.center.z};
-    e->end={req.radius,req.length,0.0f};
-    e->world_query[5]=context?4u:1u;
-    e->status_count=req.actual?1:0;
-    e->aim_uncertainty=req.aim_uncertainty;
-    e->aim_cadence=req.aim_cadence;
-    e->aim_lead=req.aim_lead;
-#if defined(HSS_ORDERED_AIM) && defined(__aarch64__)
+    e->request=req;
+    e->world_query[5]=4u; // the verified Hookshot filter, not the mode-1 control
+#if defined(__aarch64__)
     e->stability_generation=generation;
 #endif
     e->counts[0]=result.count;
@@ -483,7 +461,7 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
     e->world_query[8]=load_le<u32>(q.data()+0x20);
     e->world_query[9]=load_le<u32>(q.data()+0x24);
     e->world_query[13]=load_le<u32>(q.data()+0x34);
-    if (context && result.status==HssOverlapResult::Status::Complete) {
+    if (result.status==HssOverlapResult::Status::Complete) {
       e->all_count=static_cast<u32>(result.count);
       e->all_truncated=result.truncated;
       e->all_hits=result.all;
@@ -493,19 +471,15 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
       e->bullet=context;
       e->epoch=verified_epoch;
       decode_materials(*e,base);
-      // The ordered winner can differ from the legacy all-hit classification.
+      // The ordered winner can differ from the unordered all-hit preflight.
       // Run the nearby-surface guard for either nominal miss, not for every
       // aim frame. It is a heuristic for coordinate error, never a real hit.
-      const bool legacy_miss=hss_classify_materials(
+      const bool preflight_miss=hss_classify_materials(
           std::span<const HssMaterialHit>{e->materials.data(),e->all_count},e->all_truncated)==HssAimContact::Miss;
-      const bool ordered_miss=shadow && shadow->material_outcome()==HssAimContact::Miss;
-      if (!req.actual && (legacy_miss || ordered_miss)) {
+      const bool ordered_miss=ordered && ordered->material_outcome()==HssAimContact::Miss;
+      if (!req.verify_stored_point && (preflight_miss || ordered_miss)) {
         auto expanded=req;
-#if defined(HSS_ORDERED_AIM)
         expanded.radius+=std::max(kHssOrderedAimMissGuardRadius,req.aim_uncertainty);
-#else
-        expanded.radius+=kHssMissGuardRadius;
-#endif
         if (expanded.valid()) {
           const auto guard=hss_run_private_overlap(
             reinterpret_cast<HssCapsuleCtor>(base+kHssCapsuleCtor),
@@ -523,25 +497,16 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
           }
         }
       }
-    } else if (result.status==HssOverlapResult::Status::Complete && result.count==1) {
-      const auto* p=result.hit.data();
-      auto& h=e->hits[0][0];
-      std::memcpy(&h.normal,p,sizeof(h.normal));
-      std::memcpy(&h.pos_distance,p+0x10,sizeof(h.pos_distance));
-      h.keys={load_le<u32>(p+0x40),load_le<u32>(p+0x68)};
-      e->body_ids[0]=load_le<u32>(p+0x58);
-      e->body_flags[0]=load_le<u32>(p+0x60);
-      e->copied[0]=1;
     }
-#if defined(HSS_ORDERED_AIM) && defined(__aarch64__)
+#if defined(__aarch64__)
     // Only tentative *complete* central results can benefit from a
     // second exact-sized query. Reuse the verified, locked world route.
     // A missing, moving or unresolved target never earns consensus.
-    const auto guarded=hss_ordered_aim_outcome(shadow,e->miss_guard,req.aim_uncertainty);
-    if (req.actual || !hss_aim_sample_offsets(req.aim_cadence) || !shadow || shadow->unresolved_pair ||
-        shadow->status!=HssPipelineStatus::Complete ||
+    const auto guarded=hss_ordered_aim_outcome(ordered,e->miss_guard,req.aim_uncertainty);
+    if (req.verify_stored_point || !hss_aim_sample_offsets(req.aim_cadence) || !ordered || ordered->unresolved_pair ||
+        ordered->status!=HssPipelineStatus::Complete ||
         !overlap_abi_ready.load(std::memory_order_acquire) ||
-        ordered_shadow_faulted.load(std::memory_order_acquire) ||
+        ordered_query_faulted.load(std::memory_order_acquire) ||
         verified_epoch!=filter_epoch.load(std::memory_order_acquire) ||
         !verified.matches(q,watched_bullet.load(std::memory_order_acquire),
             watched[1].load(std::memory_order_acquire))) {
@@ -550,7 +515,7 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
       // Three sequential samples let the window settle across two
       // six-frame ticks; never execute an unbounded burst.
       for (u8 i=0;i<kHssAimProbesPerTick;++i) {
-        if (ordered_shadow_faulted.load(std::memory_order_acquire) ||
+        if (ordered_query_faulted.load(std::memory_order_acquire) ||
             verified_epoch!=filter_epoch.load(std::memory_order_acquire) ||
             generation!=stability_generation.load(std::memory_order_acquire)) {
           aim_stability.reset(); break;
@@ -561,21 +526,21 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
         u8 stack_marker=0;
         const uptr mark=reinterpret_cast<uptr>(&stack_marker);
         const auto region=platform::region_at(mark);
-        const auto room=region?hss_shadow_stack_headroom(*region,mark):std::nullopt;
+        const auto room=region?hss_query_stack_headroom(*region,mark):std::nullopt;
         if (room && *room>=kHssStackReserve) {
           auto sample=req;
           sample.center=*offset;
           platform::SafeMem mem{};
-          const auto r=hss_run_bound_ordered_pipeline(mem,base,world,verified,q,sample,ordered_workspace,true);
+          const auto r=hss_run_bound_ordered_pipeline(mem,base,world,verified,q,sample,ordered_workspace);
           if (!r.unresolved_pair) outcome=r.material_outcome();
           if (r.status==HssPipelineStatus::BodyQueryFailed ||
               r.status==HssPipelineStatus::NarrowFailed ||
               r.status==HssPipelineStatus::InvalidPair ||
               r.gate==HssPipelineGate::IdentityChanged)
-            ordered_shadow_faulted.store(true,std::memory_order_release);
+            ordered_query_faulted.store(true,std::memory_order_release);
         }
         aim_stability.record(req.frame,outcome);
-        if (ordered_shadow_faulted.load(std::memory_order_acquire)) {
+        if (ordered_query_faulted.load(std::memory_order_acquire)) {
           aim_stability.reset(); break;
         }
       }
@@ -586,7 +551,7 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
     publish();
     return result;
   };
-  // V17 proved the mode-1 control is not the genuine narrow filter.
+  // The mode-1 control is not the genuine Hookshot narrow filter.
   // Until a real shot binds mode 4, report unknown and do not query.
   if (!overlap_requested.load(std::memory_order_acquire) ||
       filter_lock.test_and_set(std::memory_order_acquire)) return;
@@ -597,7 +562,7 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
   const auto set=watched[1].load(std::memory_order_acquire);
   if (epoch!=filter_epoch.load(std::memory_order_acquire) ||
       !binding.matches(q,bullet,set)) {
-    if (req.actual || frame-last >= 30u) filter_mismatch.fetch_add(1,std::memory_order_relaxed);
+    if (req.verify_stored_point || frame-last >= 30u) filter_mismatch.fetch_add(1,std::memory_order_relaxed);
     return;
   }
   // Bullet identity was validated on the current frame thread; the
@@ -608,8 +573,8 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
       !native_read<uptr>(bullet+0xe8u) ||
       filter_epoch.load(std::memory_order_acquire)!=epoch ||
       !overlap_requested.load(std::memory_order_acquire)) return;
-#if defined(HSS_ORDERED_AIM) && defined(__aarch64__)
-  if (!req.actual) {
+#if defined(__aarch64__)
+  if (!req.verify_stored_point) {
     if (last_aim_attempt && last_aim_attempt->frame==req.frame &&
         last_aim_attempt->generation==generation && last_aim_attempt->epoch==epoch)
       return;
@@ -617,12 +582,12 @@ void try_overlap(uptr world, uptr query, u32 index, u32 frame, uptr base) noexce
 #endif
   const auto exact=run(binding,epoch);
   if (exact.status!=HssOverlapResult::Status::Incompatible) {
-    if (req.actual) {
+    if (req.verify_stored_point) {
       // Queue contention must not consume the one allowed exact-point sample.
       if (published) last_actual_frame[index].store(req.frame,std::memory_order_relaxed);
     } else {
       last_overlap_frame[index].store(frame,std::memory_order_relaxed);
-#if defined(HSS_ORDERED_AIM) && defined(__aarch64__)
+#if defined(__aarch64__)
       last_aim_attempt=AimAttempt{req.frame,generation,epoch};
 #endif
     }
@@ -651,6 +616,7 @@ void observe_world(uptr sp, uptr world, uptr collector) noexcept {
   // Sampling remains bounded, with frame-side copies only.
   const u32 frame = sampled_frame.load(std::memory_order_relaxed);
   try_overlap(world,query,index,frame,base);
+  if (!diagnostic_logging.load(std::memory_order_relaxed)) return;
   u32 last = last_world_sample[index].load(std::memory_order_relaxed);
   if (frame - last < 30u ||
       !last_world_sample[index].compare_exchange_strong(last, frame, std::memory_order_relaxed)) return;
@@ -870,116 +836,106 @@ void drain(const GameEnv& env) noexcept {
             unsigned(h.keys[0]), unsigned(h.keys[1]));
         }
     } else if (e.route == 2) {
-      if (diagnostic_logging && e.ordered_shadow) {
-        const auto& r=*e.ordered_shadow;
+      if (diagnostic_logging && e.ordered_result) {
+        const auto& r=*e.ordered_result;
         platform::log_printf("HSS ordered %s: requestFrame=%u executedFrame=%u bullet=%llx status=%u gate=%u selected=%u body=%llx key=%08x materialKnown=%u material=%08x result=%s",
-          e.status_count?"shadow":"aim",unsigned(e.caller),unsigned(e.frame),(unsigned long long)e.bullet,unsigned(r.status),unsigned(r.gate),
+          e.request.verify_stored_point?"shadow":"aim",unsigned(e.request.frame),unsigned(e.frame),(unsigned long long)e.bullet,unsigned(r.status),unsigned(r.gate),
           unsigned(r.selected.has_value()),(unsigned long long)(r.selected?r.selected->body_id:0),
           r.selected?unsigned(r.selected->target_key):0u,
           unsigned(r.selected && r.selected->target_material.has_value()),
           r.selected?unsigned(r.selected->target_material.value_or(0)):0u,
           hss_aim_contact_name(r.material_outcome()));
-        if (e.status_count || r.status!=HssPipelineStatus::Complete) {
+        if (e.request.verify_stored_point || r.status!=HssPipelineStatus::Complete) {
         platform::log_printf("HSS ordered stats: requestFrame=%u sort=%u cap=%u stack=%u bodyStatus=%u narrowStatus=%u bodies=%u pairs=%u rejectedCount=%u rejectedBody=%llx",
-          unsigned(e.caller),unsigned(r.sort_mode),unsigned(r.array_capacity),unsigned(r.stack_headroom),
+          unsigned(e.request.frame),unsigned(r.sort_mode),unsigned(r.array_capacity),unsigned(r.stack_headroom),
           unsigned(r.body_status),unsigned(r.narrow_status),unsigned(r.bodies),unsigned(r.pairs),
           unsigned(r.rejected_count),(unsigned long long)r.rejected_body);
         for (usize i=0;i<r.trace_count;++i) {
           const auto& t=r.traces[i];
           platform::log_printf("HSS ordered body: requestFrame=%u id=%llx detail=%u shapeVt=%08x flags=%08x first=%u second=%u firstKey=%08x",
-            unsigned(e.caller),(unsigned long long)t.id,unsigned(t.detail),unsigned(t.shape_vt),
+            unsigned(e.request.frame),(unsigned long long)t.id,unsigned(t.detail),unsigned(t.shape_vt),
             unsigned(t.flags),unsigned(t.first),unsigned(t.second),unsigned(t.first_key));
         }
         }
       }
       if (diagnostic_logging)
         platform::log_printf("HSS overlap: PRIVATE phase=%s world=%u requestFrame=%u executedFrame=%u center %.6f %.6f %.6f radius=%.6f length=%.6f margin=%.3f filterMode=%u status=%u count=%d filterWords=%08x/%08x/%08x (3=complete; diagnostic only)",
-        e.status_count ? "ACTUAL" : "AIM", unsigned(e.weapon), unsigned(e.caller), unsigned(e.frame),
-        double(e.start[0]),double(e.start[1]),double(e.start[2]),
-        double(e.end[0]),double(e.end[1]),double(e.end[2]),unsigned(e.world_query[5]),unsigned(e.mode),int(e.counts[0]),
+        e.request.verify_stored_point ? "ACTUAL" : "AIM", unsigned(e.weapon), unsigned(e.request.frame), unsigned(e.frame),
+        double(e.request.center.x),double(e.request.center.y),double(e.request.center.z),
+        double(e.request.radius),double(e.request.length),0.0,unsigned(e.world_query[5]),unsigned(e.mode),int(e.counts[0]),
         unsigned(e.world_query[8]),unsigned(e.world_query[9]),unsigned(e.world_query[13]));
       if (e.world_query[5]==4u && e.mode==3u) {
-        u32 self=0,other=0,unresolved=0;
-        bool identities_agree=true;
-        for (u32 j=0;j<e.all_count;++j) {
-          const auto* p=e.all_hits[j].data();
-          const u32 id=load_le<u32>(p+0x58);
-          const auto owner=resolve_hit_owner(env,e,id);
-          if (owner.self) ++self;
-          else if (owner.known) ++other;
-          else ++unresolved;
-          const auto name=diagnostic_logging && owner.actor?env.read_cstr<48>(env.read_ptr(owner.actor+off::kActorName)):std::nullopt;
-          const auto label=name?name->view():std::string_view{};
+        HssAimContact pred=HssAimContact::Unknown;
+        if (diagnostic_logging) {
+          u32 self=0,other=0,unresolved=0;
+          bool identities_agree=true;
+          for (u32 j=0;j<e.all_count;++j) {
+            const auto* p=e.all_hits[j].data();
+            const u32 id=load_le<u32>(p+0x58);
+            const auto owner=resolve_hit_owner(env,e,id);
+            if (owner.self) ++self;
+            else if (owner.known) ++other;
+            else ++unresolved;
+            const auto name=diagnostic_logging && owner.actor?env.read_cstr<48>(env.read_ptr(owner.actor+off::kActorName)):std::nullopt;
+            const auto label=name?name->view():std::string_view{};
+            if (diagnostic_logging)
+              platform::log_printf("HSS all: hit i=%u body=%08x owner=%s actor=%.*s key=%08x dist=%.6f pos %.5f %.5f %.5f",
+              unsigned(j),unsigned(id),owner.kind,int(label.size()),label.empty()?"":label.data(),
+              unsigned(load_le<u32>(p+0x68)),load_le<f64>(p+0x28),
+              load_le<f64>(p+0x10),load_le<f64>(p+0x18),load_le<f64>(p+0x20));
+            const auto& mat=e.materials[j];
+            const bool agree=(owner.self && mat.kind==HssHitKind::Self) ||
+              (owner.known && !owner.self && mat.kind==HssHitKind::Other);
+            identities_agree &= agree;
+            if (diagnostic_logging)
+              platform::log_printf("HSS material: i=%u key=%08x lockedKind=%u wrapperType=%08x decoded=%u words=%08x/%08x/%08x/%08x agree=%u",
+              unsigned(j),unsigned(load_le<u32>(p+0x68)),unsigned(mat.kind),
+              unsigned(e.wrapper_types[j]),unsigned(mat.flags.has_value()),
+              unsigned(e.material_words[j][0]),unsigned(e.material_words[j][1]),
+              unsigned(e.material_words[j][2]),unsigned(e.material_words[j][3]),
+              unsigned(agree));
+          }
           if (diagnostic_logging)
-            platform::log_printf("HSS all: hit i=%u body=%08x owner=%s actor=%.*s key=%08x dist=%.6f pos %.5f %.5f %.5f",
-            unsigned(j),unsigned(id),owner.kind,int(label.size()),label.empty()?"":label.data(),
-            unsigned(load_le<u32>(p+0x68)),load_le<f64>(p+0x28),
-            load_le<f64>(p+0x10),load_le<f64>(p+0x18),load_le<f64>(p+0x20));
-          const auto& mat=e.materials[j];
-          const bool agree=(owner.self && mat.kind==HssHitKind::Self) ||
-            (owner.known && !owner.self && mat.kind==HssHitKind::Other);
-          identities_agree &= agree;
+            platform::log_printf("HSS all: SUMMARY phase=%s requestFrame=%u total=%u self=%u other=%u unresolved=%u truncated=%u",
+            e.request.verify_stored_point?"ACTUAL":"AIM",unsigned(e.request.frame),unsigned(e.all_count),unsigned(self),
+            unsigned(other),unsigned(unresolved),unsigned(e.all_truncated));
+          const auto nominal=hss_classify_materials(std::span<const HssMaterialHit>{e.materials.data(),e.all_count},e.all_truncated || !identities_agree);
+          pred=hss_guard_miss(nominal,e.miss_guard,e.request.verify_stored_point!=0);
           if (diagnostic_logging)
-            platform::log_printf("HSS material: i=%u key=%08x lockedKind=%u wrapperType=%08x decoded=%u words=%08x/%08x/%08x/%08x agree=%u",
-            unsigned(j),unsigned(load_le<u32>(p+0x68)),unsigned(mat.kind),
-            unsigned(e.wrapper_types[j]),unsigned(mat.flags.has_value()),
-            unsigned(e.material_words[j][0]),unsigned(e.material_words[j][1]),
-            unsigned(e.material_words[j][2]),unsigned(e.material_words[j][3]),
-            unsigned(agree));
+            platform::log_printf("HSS material: SUMMARY phase=%s requestFrame=%u result=%s nominal=%s missGuard=%u guardCount=%u",
+            e.request.verify_stored_point?"ACTUAL":"AIM",unsigned(e.request.frame),hss_aim_contact_name(pred),
+            hss_aim_contact_name(nominal),unsigned(e.miss_guard),unsigned(e.guard_count));
         }
-        if (diagnostic_logging)
-          platform::log_printf("HSS all: SUMMARY phase=%s requestFrame=%u total=%u self=%u other=%u unresolved=%u truncated=%u",
-          e.status_count?"ACTUAL":"AIM",unsigned(e.caller),unsigned(e.all_count),unsigned(self),
-          unsigned(other),unsigned(unresolved),unsigned(e.all_truncated));
-        const auto nominal=hss_classify_materials(std::span<const HssMaterialHit>{e.materials.data(),e.all_count},e.all_truncated || !identities_agree);
-        const auto pred=hss_guard_miss(nominal,e.miss_guard,e.status_count!=0);
-        if (diagnostic_logging)
-          platform::log_printf("HSS material: SUMMARY phase=%s requestFrame=%u result=%s nominal=%s missGuard=%u guardCount=%u",
-          e.status_count?"ACTUAL":"AIM",unsigned(e.caller),hss_aim_contact_name(pred),
-          hss_aim_contact_name(nominal),unsigned(e.miss_guard),unsigned(e.guard_count));
-        if (!e.status_count && e.bullet==watched_bullet.load(std::memory_order_acquire) &&
+        if (!e.request.verify_stored_point && e.bullet==watched_bullet.load(std::memory_order_acquire) &&
             e.epoch==filter_epoch.load(std::memory_order_acquire) &&
             e.set==worlds[0].load(std::memory_order_acquire)) {
-#if defined(HSS_ORDERED_AIM)
-          const auto guarded=hss_ordered_aim_outcome(e.ordered_shadow,e.miss_guard,e.aim_uncertainty);
+          const auto guarded=hss_ordered_aim_outcome(e.ordered_result,e.miss_guard,e.request.aim_uncertainty);
           const bool fresh=e.stability_generation==stability_generation.load(std::memory_order_acquire);
           const auto display=fresh?e.aim_stability.display(guarded):guarded;
           const u8 boundary=fresh?e.aim_stability.boundary_mask(guarded):0;
           if (diagnostic_logging)
             platform::log_printf("HSS aim ordered HUD: requestFrame=%u result=%s legacy=%s guard=%u center %.6f %.6f %.6f lead=%.5f interval=%u",
-              unsigned(e.caller),hss_aim_contact_name(display),hss_aim_contact_name(pred),
-              unsigned(e.miss_guard),double(e.start[0]),double(e.start[1]),double(e.start[2]),
-              double(e.aim_lead),unsigned(hss_aim_interval(e.aim_cadence)));
+              unsigned(e.request.frame),hss_aim_contact_name(display),hss_aim_contact_name(pred),
+              unsigned(e.miss_guard),double(e.request.center.x),double(e.request.center.y),double(e.request.center.z),
+              double(e.request.aim_lead),unsigned(hss_aim_interval(e.request.aim_cadence)));
           if (diagnostic_logging && e.aim_stability.tested) {
             const auto& samples=e.aim_stability;
             platform::log_printf("HSS aim stability: requestFrame=%u guarded=%s tested=%u matching=%u miss=%u clank=%u success=%u unknown=%u",
-              unsigned(e.caller),hss_aim_contact_name(guarded),unsigned(samples.tested),unsigned(samples.matching),
+              unsigned(e.request.frame),hss_aim_contact_name(guarded),unsigned(samples.tested),unsigned(samples.matching),
               unsigned(samples.miss),unsigned(samples.clank),unsigned(samples.hookable),unsigned(samples.unknown));
           }
-          if (diagnostic_logging && e.ordered_shadow) {
-            const auto& r=*e.ordered_shadow;
+          if (diagnostic_logging && e.ordered_result) {
+            const auto& r=*e.ordered_result;
             platform::log_printf("HSS aim confidence: requestFrame=%u budget=%.5f hookDepth=%.5f clankDepth=%.5f mixed=%u unresolved=%u",
-                unsigned(e.caller),double(e.aim_uncertainty),double(r.hookable_depth),
+                unsigned(e.request.frame),double(e.request.aim_uncertainty),double(r.hookable_depth),
                 double(r.clank_depth),unsigned(r.has_hookable && r.has_clank),unsigned(r.unresolved_pair));
           }
-#else
-          const auto display=pred;
-          constexpr u8 boundary=0;
-#endif
-#if defined(HSS_ORDERED_AIM)
           // Never republish a central result from an interrupted aim stream.
           if (fresh)
-#endif
-          last_aim_result=AimResult{u32(e.caller),e.epoch,e.bullet,e.set,
-            {e.start[0],e.start[1],e.start[2]},display,e.stability_generation,boundary,e.aim_lead};
+          last_aim_result=AimResult{u32(e.request.frame),e.epoch,e.bullet,e.set,
+            e.request.center,display,e.stability_generation,boundary,e.request.aim_lead};
         }
 
-      } else if (diagnostic_logging && e.copied[0]) {
-        const auto& h=e.hits[0][0];
-        platform::log_printf("HSS overlap: HIT pos %.6f %.6f %.6f distance=%.6f normal %.6f %.6f %.6f keys=%08x/%08x bodyWord=%08x bodyFlags=%08x",
-          as_double(h.pos_distance[0]),as_double(h.pos_distance[1]),as_double(h.pos_distance[2]),as_double(h.pos_distance[3]),
-          as_float(h.normal[0]),as_float(h.normal[1]),as_float(h.normal[2]),
-          unsigned(h.keys[0]),unsigned(h.keys[1]),unsigned(e.body_ids[0]),unsigned(e.body_flags[0]));
       }
     } else {
       const auto& q = e.world_query;
@@ -1009,7 +965,7 @@ void drain(const GameEnv& env) noexcept {
 }
 }  // namespace
 
-void init_hss_native_diag(const GameEnv& env) noexcept {
+void init_hss_predictor(const GameEnv& env) noexcept {
   if (!env || env.build->revision != kHssNativeRevision) return;
   for (usize i = 0; i < 2; ++i) {
     const u32 at = env.build->cave_start + kHssNativeOffsets[i];
@@ -1053,41 +1009,39 @@ void init_hss_native_diag(const GameEnv& env) noexcept {
     ptr(0x4bcbd60+0x10)==env.main_base+0x216e60u &&
     ptr(0x4bcbd60+0x60)==env.main_base+0x48d1d0u;
   material_abi_ready.store(material_ok,std::memory_order_release);
-  platform::log_printf("HSS material: native lookup %s (experimental)",material_ok?"verified":"unavailable");
+  platform::log_printf("HSS material: native lookup %s",material_ok?"verified":"unavailable");
   platform::log_printf("HSS overlap: private constructor/collector %s (opt-in only)", overlap_ok ? "verified" : "unavailable");
-#if defined(HSS_ORDERED_AIM) && defined(__aarch64__)
+#if defined(__aarch64__)
   platform::log_printf("HSS ordered aim: native predictor %s", material_ok ? "ready" : "unavailable");
-#elif defined(HSS_ORDERED_SHADOW) && defined(__aarch64__)
-  platform::log_printf("HSS ordered shadow: TEST ENABLED (target resolution; actual point only; min stack=%u; no HUD change)", unsigned(kHssStackReserve));
 #else
-  platform::log_printf("HSS ordered shadow: disabled (normal build)");
+  // Host tests cannot call the ARM64 game functions.
 #endif
   platform::log_printf("HSS native: geometry and world closest-points result observers ready (inactive until HSS predictor)");
 }
 
-void hss_native_set_diagnostic_logging(bool enabled) noexcept {
-  diagnostic_logging = enabled;
+void hss_predictor_set_diagnostic_logging(bool enabled) noexcept {
+  diagnostic_logging.store(enabled,std::memory_order_relaxed);
 }
 
-void hss_native_watch(const GameEnv& env, uptr longshot_set, uptr hookshot_set, u32 frame, uptr hookshot_bullet, uptr hookshot_body, uptr hookshot_actor, uptr link) noexcept {
+void hss_predictor_watch(const GameEnv& env, uptr longshot_set, uptr hookshot_set, u32 frame, uptr hookshot_bullet, uptr hookshot_body, uptr hookshot_actor, uptr link) noexcept {
   if (!installed || !env) return;
   drain(env);
-#if (defined(HSS_ORDERED_SHADOW) || defined(HSS_ORDERED_AIM)) && defined(__aarch64__)
+#if defined(__aarch64__)
   static bool reported_fault=false;
-  if (!reported_fault && ordered_shadow_faulted.load(std::memory_order_acquire)) {
+  if (!reported_fault && ordered_query_faulted.load(std::memory_order_acquire)) {
     reported_fault=true;
     platform::log_printf("HSS native: ordered collision query faulted; predictor unavailable");
   }
 #endif
   const bool enable = longshot_set || hookshot_set;
-  if (!enable) hss_native_aim_request(std::nullopt);
+  if (!enable) hss_predictor_request(std::nullopt);
   const std::array<uptr, 2> sets{longshot_set, hookshot_set};
   const bool changed_sets = sets != last_sets;
   if (changed_sets || hookshot_bullet!=watched_bullet.load(std::memory_order_acquire)) {
     overlap_requested.store(false,std::memory_order_release);
     filter_epoch.fetch_add(1,std::memory_order_acq_rel);
     watched_bullet.store(hookshot_set?hookshot_bullet:0,std::memory_order_release);
-    hss_native_aim_request(std::nullopt);
+    hss_predictor_request(std::nullopt);
     recent = {};
     recent_next = 0;
     last_sets = sets;
@@ -1136,7 +1090,6 @@ void hss_native_watch(const GameEnv& env, uptr longshot_set, uptr hookshot_set, 
       platform::log_printf("HSS native: totals geometry=%u/%u worldSamples=%u/%u dropped=%u repeated=%u limited=%u (geometry matched/calls; world sampled/calls)",
       unsigned(matched[0].load()), unsigned(calls[0].load()), unsigned(matched[1].load()),
       unsigned(calls[1].load()), unsigned(dropped.load()), unsigned(suppressed), unsigned(limited));
-#if defined(HSS_ORDERED_AIM)
     if (aim_fresh_stats.frames) {
       const auto& s=aim_fresh_stats;
       if (diagnostic_logging)
@@ -1145,34 +1098,32 @@ void hss_native_watch(const GameEnv& env, uptr longshot_set, uptr hookshot_set, 
           unsigned(s.identity),unsigned(s.spatial),unsigned(s.spatial_lead),unsigned(s.unknown));
       aim_fresh_stats={};
     }
-#endif
     if (diagnostic_logging && overlap_calls.load())
       platform::log_printf("HSS overlap: totals calls=%u completed=%u failed=%u hookMode4Calls=%u unboundOrMismatch=%u",
         unsigned(overlap_calls.load()),unsigned(overlap_completed.load()),unsigned(overlap_failed.load()),
         unsigned(filter_calls.load()),unsigned(filter_mismatch.load()));
   }
 }
-bool hss_native_aim_available() noexcept {
-#if defined(HSS_ORDERED_AIM) && defined(__aarch64__)
+bool hss_predictor_available() noexcept {
+#if defined(__aarch64__)
   return installed && overlap_abi_ready.load(std::memory_order_acquire) &&
       material_abi_ready.load(std::memory_order_acquire) &&
-      !ordered_shadow_faulted.load(std::memory_order_acquire);
+      !ordered_query_faulted.load(std::memory_order_acquire);
 #else
   return false;
 #endif
 }
-bool hss_native_aim_bound() noexcept {
-  return hss_native_aim_available() &&
+bool hss_predictor_bound() noexcept {
+  return hss_predictor_available() &&
       watched_bullet.load(std::memory_order_acquire) &&
       watched[1].load(std::memory_order_acquire) &&
       worlds[0].load(std::memory_order_acquire) &&
       published_binding_epoch.load(std::memory_order_acquire)==filter_epoch.load(std::memory_order_acquire);
 }
-void hss_native_aim_request(std::optional<HssOverlapRequest> request) noexcept {
-#if defined(HSS_ORDERED_AIM)
+void hss_predictor_request(std::optional<HssOverlapRequest> request) noexcept {
   // Invalidate rolling samples when a shot, disabled aim or scene
   // transition cancels the aim stream. Do not touch callback-owned state.
-  if (!request || request->actual || !request->valid() ||
+  if (!request || request->verify_stored_point || !request->valid() ||
       !overlap_abi_ready.load(std::memory_order_acquire)) {
     stability_generation.fetch_add(1,std::memory_order_acq_rel);
     aim_motion.reset();
@@ -1183,7 +1134,6 @@ void hss_native_aim_request(std::optional<HssOverlapRequest> request) noexcept {
       request->aim_lead=aim_motion.lead.length();
     }
   }
-#endif
   if (!request || !request->valid() || !overlap_abi_ready.load(std::memory_order_acquire)) {
     last_aim_result.reset();
     overlap_requested.store(false,std::memory_order_release);
@@ -1191,52 +1141,37 @@ void hss_native_aim_request(std::optional<HssOverlapRequest> request) noexcept {
   }
   if (request_lock.test_and_set(std::memory_order_acquire)) return;
   overlap_request=*request;
-#if defined(HSS_ORDERED_AIM)
   overlap_request_generation=stability_generation.load(std::memory_order_acquire);
-#endif
   request_lock.clear(std::memory_order_release);
   overlap_requested.store(true,std::memory_order_release);
 }
-std::optional<HssAimContact> hss_native_aim_prediction(u32 frame, Vec3 center, u8* boundary_mask) noexcept {
+std::optional<HssAimContact> hss_predictor_result(u32 frame, Vec3 center, u8* boundary_mask) noexcept {
   if (boundary_mask) *boundary_mask=0;
-#if defined(HSS_ORDERED_AIM)
   ++aim_fresh_stats.frames;
-#endif
   if (!last_aim_result || !material_abi_ready.load(std::memory_order_acquire) ||
       !overlap_abi_ready.load(std::memory_order_acquire)) {
-#if defined(HSS_ORDERED_AIM)
     ++aim_fresh_stats.missing;
-#endif
     return std::nullopt;
   }
   const auto& r=*last_aim_result;
-#if defined(HSS_ORDERED_AIM)
 #if defined(__aarch64__)
-  if (ordered_shadow_faulted.load(std::memory_order_acquire)) return std::nullopt;
+  if (ordered_query_faulted.load(std::memory_order_acquire)) return std::nullopt;
 #endif
   if (r.stability_generation!=stability_generation.load(std::memory_order_acquire)) {
     ++aim_fresh_stats.identity; return std::nullopt;
   }
   constexpr f32 max_drift=kHssOrderedAimMaxDrift;
-#else
-  constexpr f32 max_drift=0.03f;
-#endif
   if (r.epoch!=filter_epoch.load(std::memory_order_acquire) ||
       r.bullet!=watched_bullet.load(std::memory_order_acquire) ||
       r.world!=worlds[0].load(std::memory_order_acquire)) {
-#if defined(HSS_ORDERED_AIM)
     ++aim_fresh_stats.identity;
-#endif
     return std::nullopt;
   }
   if (!hss_aim_spatial_fresh(frame,r.frame,center,r.center,max_drift,r.lead)) {
-#if defined(HSS_ORDERED_AIM)
     ++aim_fresh_stats.spatial;
     if (r.lead>0) ++aim_fresh_stats.spatial_lead;
-#endif
     return std::nullopt;
   }
-#if defined(HSS_ORDERED_AIM)
   ++aim_fresh_stats.accepted;
   if (r.lead>0) ++aim_fresh_stats.accepted_lead;
   if (hss_ordered_aim_nominal(r.contact)==HssAimContact::Unknown) ++aim_fresh_stats.unknown;
@@ -1244,7 +1179,6 @@ std::optional<HssAimContact> hss_native_aim_prediction(u32 frame, Vec3 center, u
       dist_sq(center,r.center)<=0.005f*0.005f;
   if (!sampled_fresh) return hss_aim_without_consensus(r.contact);
   if (boundary_mask) *boundary_mask=r.boundary_mask;
-#endif
   return r.contact;
 }
 }  // namespace gz::game

@@ -162,7 +162,7 @@ constexpr u64 kPendingSuppressedBit = 1ull << 19;
 }  // namespace bullet_off
 
 // The named Bullet controller's contact set. See the 1.0.0 hstrace diagnostics
-// and fixtures referenced in docs/LOAD-HSS.md. The two array layouts share a
+// and fixtures referenced in docs/HOOKSHOT-STORAGE.md. The two array layouts share a
 // stride. Mode 2 can also link entries through an embedded list node.
 namespace contact_off {
 constexpr u32 kMode = 0xA0;
@@ -435,7 +435,7 @@ uptr find_bullet(const GameEnv& env, uptr hook, uptr& out_body, bool write = tru
 // Follow the exact two pure getters used by the native narrow-phase call:
 // wrapper vtable +60 -> ldr x0,[x0,#e0]; handle vtable +10 -> ldr x0,[x0,#8].
 // Read and validate the pointers; do not call virtuals or retain a live shape.
-std::optional<HssCapsuleGeometry> trace_native_aim_shape(const GameEnv& env, uptr bullet, bool active, bool trace=true) noexcept {
+std::optional<HssCapsuleGeometry> read_native_hookshot_capsule(const GameEnv& env, uptr bullet) noexcept {
   if (env.build->revision != 65536) return std::nullopt;
   const uptr wrapper = env.read_ptr(bullet + 0xe8);
   if (!wrapper || !env.has_vtable(wrapper, 0x4bcbd60u) ||
@@ -448,28 +448,7 @@ std::optional<HssCapsuleGeometry> trace_native_aim_shape(const GameEnv& env, upt
   const auto bytes = env.read_opt<std::array<u8, 0xb0>>(data);
   if (!bytes) return std::nullopt;
   const auto cap = decode_hss_native_capsule(*bytes);
-  const auto aligned = cap ? cap->aligned_geometry() : std::nullopt;
-  if (!trace) return aligned;
-  // Never retain a live pointer for another thread; copy only dimensions.
-  static uptr last_data = 0, last_wrapper = 0;
-  static bool last_active = false;
-  if (wrapper == last_wrapper && data == last_data && active == last_active) return aligned;
-  last_data = data; last_wrapper = wrapper; last_active = active;
-  platform::log_printf("HSS aim native shape: active=%u wrapper=%llx handle=%llx handleVt=%llx data=%llx",
-    unsigned(active), (unsigned long long)wrapper, (unsigned long long)handle,
-    (unsigned long long)handle_vt, (unsigned long long)data);
-  // Keep a bounded object snapshot for verifying the remaining shape fields.
-  for (usize i = 0; i < bytes->size(); i += 16)
-    platform::log_printf("HSS aim native shape: +%02x %08x %08x %08x %08x",
-      unsigned(i), unsigned(load_le<u32>(bytes->data()+i)), unsigned(load_le<u32>(bytes->data()+i+4)),
-      unsigned(load_le<u32>(bytes->data()+i+8)), unsigned(load_le<u32>(bytes->data()+i+12)));
-  if (cap)
-    platform::log_printf("HSS aim native capsule: a %.6f %.6f %.6f b %.6f %.6f %.6f radius=%.6f aligned=%u",
-      double(cap->a.x), double(cap->a.y), double(cap->a.z), double(cap->b.x), double(cap->b.y),
-      double(cap->b.z), double(cap->radius), unsigned(aligned.has_value()));
-  else
-    platform::log_printf("HSS aim native capsule: unrecognized layout; native prediction unavailable");
-  return aligned;
+  return cap ? cap->aligned_geometry() : std::nullopt;
 }
 
 // Read-only diagnostic; emit once per distinct shape/vtable/function tuple.
@@ -526,48 +505,6 @@ void dump_contact_words(const GameEnv& env, const char* label, uptr addr, usize 
       platform::log_printf("HSS live: %s %llx +%03x %016llx %016llx", label,
           static_cast<unsigned long long>(addr), static_cast<unsigned>(off),
           static_cast<unsigned long long>(*a), static_cast<unsigned long long>(*b));
-  }
-}
-
-// Read-only snapshots on shot/enable transitions; never invoke native physics.
-[[maybe_unused]] void trace_hss_contacts(const GameEnv& env, uptr bullet, u8 active) noexcept {
-  const uptr set = env.read_ptr(bullet + bullet_off::kContactsPtr);
-  const u32 enabled = env.read_or<u32>(bullet + bullet_off::kEnabledFlags) & 1u;
-  static uptr last_bullet = 0, last_set = 0;
-  static u32 last_enabled = 2, last_active = 2;
-  if (bullet == last_bullet && set == last_set && enabled == last_enabled && active == last_active) return;
-  last_bullet = bullet; last_set = set; last_enabled = enabled; last_active = active;
-  platform::log_printf("HSS contactdiag: active=%u enabled=%u bullet=%llx set=%llx", unsigned(active), unsigned(enabled),
-      static_cast<unsigned long long>(bullet), static_cast<unsigned long long>(set));
-  dump_contact_words(env, "diag-bullet", bullet, 0x100);
-  dump_contact_words(env, "diag-set", set, 0xC0);
-  if (env.build->revision == 65536) {
-    const auto sort = env.read_opt<u32>(set + 0xc0);
-    const auto capacity = env.read_opt<u32>(set + 0x20);
-    const auto motion = env.read_opt<u32>(bullet + 0xf8);
-    if (sort && capacity && motion)
-      platform::log_printf("HSS ordered route: sort=%u capacity=%u motion=%u",
-        unsigned(*sort), unsigned(*capacity), unsigned(*motion));
-  }
-  if (!mapped(env, set, bullet_off::kContactsSize, false)) return;
-  const u32 mode = env.read_or<u32>(set + contact_off::kMode);
-  const u8 linked = env.read_or<u8>(set + contact_off::kLinked);
-  if (mode != 1 && mode != 2) return;
-  if (mode == 2 && linked == 1) {
-    platform::log_printf("HSS contactdiag: mode=2 linked head=%llx node_offset=%u",
-      static_cast<unsigned long long>(env.read_ptr(set + contact_off::kHead + contact_off::kNext)),
-      unsigned(env.read_or<u32>(set + contact_off::kNodeOffset)));
-    return;
-  }
-  const u32 count = env.read_or<u32>(set + (mode == 1 ? 0x08 : 0x0C));
-  const uptr array = env.read_ptr(set + (mode == 1 ? 0x28 : 0x38));
-  platform::log_printf("HSS contactdiag: mode=%u count=%u array=%llx",
-    unsigned(mode), unsigned(count), static_cast<unsigned long long>(array));
-  if (count > contact_off::kMaxEntries) return;
-  for (u32 i = 0; i < count && i < 16; ++i) {
-    const auto word = env.read_opt<u64>(array + contact_off::kEntrySize * i);
-    if (!word) break;
-    platform::log_printf("HSS contactdiag: array[%u]=%016llx", unsigned(i), static_cast<unsigned long long>(*word));
   }
 }
 
@@ -638,7 +575,7 @@ std::optional<bool> bullet_contact(const GameEnv& env, uptr bullet, std::optiona
     if (trace && dumped++ < 4) {
       dump_contact_words(env, "entry", entry, kEntrySize);
       dump_contact_words(env, "pair", pair, kPairSize);
-      // Stage 6 diagnostic: these fields are inferred from live traces.
+      // Diagnostic geometry fields inferred from live traces.
       // Keep the existing first-contact flag logic completely independent.
       const auto a = env.read_opt<Vec3>(pair + 0x00);
       const auto b = env.read_opt<Vec3>(pair + 0x0C);
@@ -1320,7 +1257,7 @@ std::optional<Vec3> estimate_hookshot_storage_point(Vec3 feet, const CameraPose&
   const Vec3 pose = bone - feet;
   const f32 side = pose.dot(right);
   const f32 ahead = pose.dot(forward);
-  // Stage 7: fit local forward/right/up offsets from the 41 completed
+  // Fit local forward/right/up offsets from the 41 completed
   // captures in the two preceding wall logs (09:15:46 and 09:32:25).
   // Include the idle bone's local forward position and height, in addition
   // to pitch and lateral position. No surface or world-coordinate lookup.
@@ -1424,7 +1361,7 @@ std::optional<HookshotBodyCapsule> read_hookshot_body(const GameEnv& env,u32 key
   if (!enabled || !(*enabled&1u) || mode!=kBulletModeHook) return std::nullopt;
   const auto pose=env.read_opt<HookshotBulletPose>(bullet+bullet_off::kCurrMotion);
   if (!pose || !pose->pos.bounded(kMaxWorldCoord)) return std::nullopt;
-  const auto g=trace_native_aim_shape(env,bullet,*active!=0,false);
+  const auto g=read_native_hookshot_capsule(env,bullet);
   if (!g) return std::nullopt;
   if (!*active) {
     // Only a genuinely held storage has an idle but still enabled controller.
@@ -1437,7 +1374,7 @@ std::optional<HookshotBodyCapsule> read_hookshot_body(const GameEnv& env,u32 key
   return hookshot_pose_capsule(*pose,*g);
 }
 
-std::optional<HookshotAimSample> read_hookshot_aim(const GameEnv& env, u32 key) noexcept {
+std::optional<HookshotAimSample> read_hookshot_aim(const GameEnv& env, u32 key, bool include_diagnostics) noexcept {
   if (!env || !env.build->hs_vt_hitcheck || !env.build->hs_vt_bullet)
     return std::nullopt;
   const uptr rec = hookshot_weapon_record(env, key);
@@ -1445,11 +1382,11 @@ std::optional<HookshotAimSample> read_hookshot_aim(const GameEnv& env, u32 key) 
     return std::nullopt;
   const auto flags = env.read_opt<std::array<u8, hsoff::kRecReady - hsoff::kRecActive + 1>>(
       rec + hsoff::kRecActive);
-  const auto words = env.read_opt<std::array<u32, 24>>(rec + 0x58);
+  const auto words = include_diagnostics ? env.read_opt<std::array<u32, 24>>(rec + 0x58) : std::nullopt;
   const auto start = env.read_opt<Vec3>(rec + hsoff::kRecStart);
   const auto target = env.read_opt<Vec3>(rec + hsoff::kRecTarget);
   const auto dir = env.read_opt<Vec3>(rec + rec_off::kDir);
-  if (!flags || !words || !start || !target || !dir)
+  if (!flags || !start || !target || !dir)
     return std::nullopt;
   const bool pose_valid=start->bounded(kPlausibleCoord) && target->bounded(kPlausibleCoord) &&
                         dir->bounded(kPlausibleCoord);
@@ -1463,25 +1400,27 @@ std::optional<HookshotAimSample> read_hookshot_aim(const GameEnv& env, u32 key) 
                        .flags = (*flags)[rec_off::kFlags - hsoff::kRecActive],
                        .start = pose_valid?*start:Vec3{}, .target = pose_valid?*target:Vec3{},
                        .direction = pose_valid?*dir:Vec3{}, .record_pose_valid=pose_valid,
-                       .record_words = *words};
+                       .record_words = words};
   const uptr hook = linked_actor(env, rec + rec_off::kHookLink);
   if (!hook)
     return s;
   const auto name = env.read_cstr<32>(env.read_ptr(hook + off::kActorName));
   if (!name || name->view() != "Shootable_Hook")
     return s;
-  s.hook_pos = aim_vec(env, hook + off::kActorPos);
-  const uptr c = env.follow(hook, {off::kActorComponents, comp_off::kSlot}).value_or(0);
-  if (mapped(env, c, comp_off::kSize, false) && env.read_ptr(c + comp_off::kOwner) == hook &&
-      env.read_or<u32>(c + comp_off::kType) == comp_off::kExpectedType && vtable_off(env, c)) {
-    s.cached_target = aim_vec(env, c + comp_off::kCachedRecord + hsoff::kRecTarget);
-    s.cached_direction = aim_vec(env, c + comp_off::kCachedRecord + rec_off::kDir);
+  if (include_diagnostics) {
+    s.hook_pos = aim_vec(env, hook + off::kActorPos);
+    const uptr c = env.follow(hook, {off::kActorComponents, comp_off::kSlot}).value_or(0);
+    if (mapped(env, c, comp_off::kSize, false) && env.read_ptr(c + comp_off::kOwner) == hook &&
+        env.read_or<u32>(c + comp_off::kType) == comp_off::kExpectedType && vtable_off(env, c)) {
+      s.cached_target = aim_vec(env, c + comp_off::kCachedRecord + hsoff::kRecTarget);
+      s.cached_direction = aim_vec(env, c + comp_off::kCachedRecord + rec_off::kDir);
+    }
+    s.query = read_aim_query(env, find_hitcheck(env, hook, false));
   }
-  s.query = read_aim_query(env, find_hitcheck(env, hook, false));
   uptr body = 0;
   const uptr bullet = find_bullet(env, hook, body, false);
   if (bullet) {
-    s.capsule = trace_native_aim_shape(env, bullet, s.active != 0, false);
+    s.capsule = read_native_hookshot_capsule(env, bullet);
     const uptr set = env.read_ptr(bullet + bullet_off::kContactsPtr);
     if (mapped(env, set, bullet_off::kContactsSize, false)) {
       s.native_contact_set = set;
@@ -1489,12 +1428,14 @@ std::optional<HookshotAimSample> read_hookshot_aim(const GameEnv& env, u32 key) 
       s.native_body = body;
       s.native_actor = hook;
     }
-    s.bullet_pos = aim_vec(env, bullet + bullet_off::kCurrMotion);
-    s.bullet_enabled = env.read_opt<u32>(bullet + bullet_off::kEnabledFlags);
-    s.bullet_mode = env.read_opt<u32>(bullet + bullet_off::kMode);
-    // Disabled controllers may retain a previous contact list. Don't treat it as live.
-    if (s.bullet_enabled && (*s.bullet_enabled & 1u) && s.bullet_mode == kBulletModeHook)
-      s.bullet_contact = bullet_contact(env, bullet, s.bullet_hookable);
+    if (include_diagnostics) {
+      s.bullet_pos = aim_vec(env, bullet + bullet_off::kCurrMotion);
+      s.bullet_enabled = env.read_opt<u32>(bullet + bullet_off::kEnabledFlags);
+      s.bullet_mode = env.read_opt<u32>(bullet + bullet_off::kMode);
+      // Disabled controllers may retain a previous contact list. Don't treat it as live.
+      if (s.bullet_enabled && (*s.bullet_enabled & 1u) && s.bullet_mode == kBulletModeHook)
+        s.bullet_contact = bullet_contact(env, bullet, s.bullet_hookable);
+    }
   }
   return s;
 }
@@ -1505,10 +1446,15 @@ void trace_hookshot_aim(const HookshotAimSample& s) noexcept {
   trace_vec("record start", s.record_pose_valid?std::optional<Vec3>(s.start):std::nullopt);
   trace_vec("record target", s.record_pose_valid?std::optional<Vec3>(s.target):std::nullopt);
   trace_vec("record dir", s.record_pose_valid?std::optional<Vec3>(s.direction):std::nullopt);
-  for (usize i = 0; i < s.record_words.size(); i += 4)
-    platform::log_printf("HSS aim: record +%02x %08x %08x %08x %08x", unsigned(0x58 + 4*i),
-                         unsigned(s.record_words[i]), unsigned(s.record_words[i+1]),
-                         unsigned(s.record_words[i+2]), unsigned(s.record_words[i+3]));
+  if (s.record_words) {
+    const auto& words = *s.record_words;
+    for (usize i = 0; i < words.size(); i += 4)
+      platform::log_printf("HSS aim: record +%02x %08x %08x %08x %08x", unsigned(0x58 + 4*i),
+                           unsigned(words[i]), unsigned(words[i+1]),
+                           unsigned(words[i+2]), unsigned(words[i+3]));
+  } else {
+    platform::log_printf("HSS aim: record dump unavailable");
+  }
   trace_vec("cached target", s.cached_target);
   trace_vec("cached dir", s.cached_direction);
   trace_vec("hook actor", s.hook_pos);

@@ -197,7 +197,7 @@ struct HookshotStorage {
   State state = Empty;
   std::optional<Vec3> pos{};
   std::optional<bool> contact{};
-  std::optional<bool> hookable{};  // experimental contact classification
+  std::optional<bool> hookable{};  // material classification, not an actor-specific pull guarantee
   uptr bullet_identity=0; // only populated on a live, verified held controller
 };
 
@@ -226,7 +226,7 @@ struct HookshotStorageProbe {
 // No native calls, contact queries or writes; resolve each identity anew.
 HookshotStorageProbe read_hookshot_storage_probe(const GameEnv& env,u32 key) noexcept;
 
-// Read-only diagnostic for pre-shot aiming. Record/query values can be stale
+// Optional diagnostic data for pre-shot aiming. Record/query values can be stale
 // when idle; none of these alone is a collision prediction.
 struct HookshotAimQuery {
   u16 status = 0;
@@ -246,7 +246,7 @@ struct HookshotAimSample {
   Vec3 target{};
   Vec3 direction{};
   bool record_pose_valid=true; // idle uninitialised vectors need not hide controller identity
-  std::array<u32, 24> record_words{};  // +0x58..0xB7, raw candidate fields
+  std::optional<std::array<u32, 24>> record_words{};  // +0x58..0xB7, raw candidate fields
   std::optional<Vec3> hook_pos{};
   std::optional<Vec3> cached_target{};
   std::optional<Vec3> cached_direction{};
@@ -292,7 +292,7 @@ std::optional<Vec3> estimate_hookshot_storage_point(Vec3 feet, const CameraPose&
                                                    const std::array<f32, 12>* weapon_r = nullptr,
                                                    bool refine_pose = false) noexcept;
 
-std::optional<HookshotAimSample> read_hookshot_aim(const GameEnv& env, u32 key) noexcept;
+std::optional<HookshotAimSample> read_hookshot_aim(const GameEnv& env, u32 key, bool include_diagnostics = false) noexcept;
 void trace_hookshot_aim(const HookshotAimSample& sample) noexcept;
 // Inventory Link's HitCheck table, if present; dump only the known query layout.
 void trace_link_aim_queries(const GameEnv& env, bool inventory) noexcept;

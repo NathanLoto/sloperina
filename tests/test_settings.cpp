@@ -54,15 +54,15 @@ void test_round_trip_and_debounce() {
   core_settings().frame_advance = true;
   auto& hss = features::hsstore_feature();
   assert(!hss.show_status && !hss.show_status_coordinates);
-  assert(!hss.show_overlay && !hss.show_hookshot_body && !hss.aim_diagnostic);
+  assert(!hss.show_overlay && !hss.show_hookshot_hitbox && !hss.show_predictor);
   assert(!hss.show_aim_coordinates && !hss.show_aim_confidence);
   hss.show_status = true;
   hss.show_status_coordinates = true;
   hss.show_overlay = true;
-  hss.aim_diagnostic = true;
+  hss.show_predictor = true;
   features::hsstore_feature().show_aim_coordinates = true;
   features::hsstore_feature().show_aim_confidence = true;
-  features::hsstore_feature().show_hookshot_body = true;
+  features::hsstore_feature().show_hookshot_hitbox = true;
   binds().set_mask(Command::MenuOpen, btn::L | btn::R);
 
   assert(save_settings(fs).has_value());
@@ -85,19 +85,19 @@ void test_round_trip_and_debounce() {
   hss.show_status = false;
   hss.show_status_coordinates = false;
   hss.show_overlay = false;
-  hss.aim_diagnostic = false;
+  hss.show_predictor = false;
   features::hsstore_feature().show_aim_coordinates = false;
   features::hsstore_feature().show_aim_confidence = false;
-  features::hsstore_feature().show_hookshot_body = false;
+  features::hsstore_feature().show_hookshot_hitbox = false;
   binds().reset_defaults();
   assert(load_settings(fs).has_value());
   assert(core_settings().menu_scale == 48);
   assert(core_settings().menu_position == render::MenuPosition::BottomRight);
   assert(core_settings().frame_advance == true);
   assert(hss.show_status && hss.show_status_coordinates);
-  assert(hss.show_overlay && hss.aim_diagnostic);
+  assert(hss.show_overlay && hss.show_predictor);
   assert(features::hsstore_feature().show_aim_coordinates && features::hsstore_feature().show_aim_confidence);
-  assert(features::hsstore_feature().show_hookshot_body);
+  assert(features::hsstore_feature().show_hookshot_hitbox);
   assert(binds().mask(Command::MenuOpen) == (btn::L | btn::R));
   binds().reset_defaults();
 
