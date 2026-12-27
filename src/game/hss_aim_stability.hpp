@@ -1,9 +1,10 @@
 #pragma once
+#include <string_view>
 #include "game/hss_native_overlap.hpp"
 
 namespace gz::game {
 
-// Six axial perturbations of a stable estimated release point. These
+// Six axial perturbations of one estimated release point. These
 // are deterministic checks, not independent draws or a probability.
 constexpr HssAimContact hss_uncertain_nominal(HssAimContact c) noexcept {
   switch(c) {
@@ -35,10 +36,10 @@ constexpr HssAimContact hss_ordered_aim_nominal(HssAimContact c) noexcept {
 }
 constexpr std::string_view hss_ordered_aim_label(HssAimContact c) noexcept {
   switch(hss_ordered_aim_nominal(c)) {
-    case HssAimContact::Hookable: return "HSS aim: success";
-    case HssAimContact::Clank: return "HSS aim: clank";
-    case HssAimContact::Miss: return "HSS aim: miss";
-    default: return "HSS aim: unknown";
+    case HssAimContact::Hookable: return "Contact: hookable";
+    case HssAimContact::Clank: return "Contact: clank";
+    case HssAimContact::Miss: return "Contact: no";
+    default: return "Contact: unknown";
   }
 }
 // Optional diagnostic text is independent of the central label and color.
@@ -57,23 +58,9 @@ constexpr std::string_view hss_ordered_aim_confidence_label(HssAimContact c,u8 b
     default: return "Confidence: strong estimate";
   }
 }
-// Lose only the extra confidence if its stricter freshness limit fails.
-// The caller separately enforces the original central-position limit.
-constexpr HssAimContact hss_aim_without_consensus(HssAimContact c) noexcept {
-  switch(c) {
-    case HssAimContact::SampledHookable: return HssAimContact::NearHookable;
-    case HssAimContact::SampledClank: return HssAimContact::NearClank;
-    case HssAimContact::SampledMiss: return HssAimContact::Near;
-    default: return c;
-  }
-}
-
-// Main-thread motion estimator. A 1.5 mm/frame threshold is chosen to
-// keep six-frame travel within the existing 1 cm cache drift allowance;
-// 5 mm/frame selects the one-frame cadence. The original cache drift
-// limit is unchanged; very fast aim can still outrun it.
-// Require three calmer game frames before slowing down. Repeated calls
-// in the same game frame cannot accelerate the schedule or calm it.
+// Main-thread motion estimator for the smooth-aim one-frame lead.
+// Retain the existing thresholds and hysteresis; all modes now query
+// once per frame and may run a complete six-point batch.
 struct HssAimMotionTracker {
   Vec3 previous{};
   u32 previous_frame=0;
@@ -140,7 +127,7 @@ struct HssAimStabilityResult {
   // outcomes were observed. Unknown samples never create a boundary
   // or a confident label. The caller must enforce freshness and drift.
   constexpr u8 boundary_mask(HssAimContact guarded) const noexcept {
-    if (!tested || hss_uncertain_nominal(guarded)!=nominal) return 0;
+    if (!tested || hss_ordered_aim_nominal(guarded)!=nominal) return 0;
     u8 mask=hss_aim_outcome_bit(nominal);
     if (!mask) return 0;
     if (miss) mask|=kHssAimMissBit;
@@ -149,83 +136,55 @@ struct HssAimStabilityResult {
     return (mask&(mask-1))?mask:0;
   }
   HssAimContact display(HssAimContact guarded) const noexcept {
-    if (tested!=6 || matching!=6 || hss_uncertain_nominal(guarded)!=nominal) return guarded;
+    if (tested!=6 || matching!=6 || hss_ordered_aim_nominal(guarded)!=nominal) return guarded;
     switch(guarded) {
+      case HssAimContact::Miss:
       case HssAimContact::Near: return HssAimContact::SampledMiss;
+      case HssAimContact::Clank:
       case HssAimContact::NearClank: return HssAimContact::SampledClank;
+      case HssAimContact::Hookable:
       case HssAimContact::NearHookable: return HssAimContact::SampledHookable;
       default: return guarded;
     }
   }
 };
 
-// At most three extra native ordered queries per existing six-frame aim tick.
-inline constexpr u8 kHssAimProbesPerTick=3;
-// Anchor and samples are discarded on drift, identity or class change,
-// a confirmed storage query, or a gap in requests. Rolling replacement
-// refreshes all six probes in two ticks during steady aiming.
-struct HssAimStability {
-  bool valid=false;
+// A new batch per native update. Every offset shares the exact central
+// request, and no probe from an older request can contribute to consensus.
+inline constexpr u8 kHssAimProbesPerTick=6;
+struct HssAimBatch {
   Vec3 anchor{};
-  f32 radius=0,length=0,budget=0;
-  u32 epoch=0,generation=0,last_frame=0;
-  uptr bullet=0,world=0;
-  HssAimContact nominal=HssAimContact::Unknown;
-  u8 mask=0,next=0,frame_count=0;
-  std::array<HssAimContact,6> outcomes{};
+  f32 h=0,v=0;
+  HssAimStabilityResult samples{};
 
-  void reset() noexcept { *this={}; }
-  std::optional<Vec3> prepare(const HssOverlapRequest& req,uptr bullet_id,uptr world_id,
-      u32 identity_epoch,u32 request_generation,HssAimContact guarded) noexcept {
-    const auto n=hss_uncertain_nominal(guarded);
-    if (req.verify_stored_point || !hss_aim_sample_offsets(req.aim_cadence) || !req.valid() || !bullet_id || !world_id ||
-        n==HssAimContact::Unknown || req.aim_uncertainty<=0) {
-      reset(); return std::nullopt;
-    }
-    if (!valid || epoch!=identity_epoch || generation!=request_generation || bullet!=bullet_id || world!=world_id ||
-        nominal!=n || radius!=req.radius || length!=req.length ||
-        dist_sq(anchor,req.center)>0.005f*0.005f ||
-        req.aim_uncertainty-budget>0.005f || budget-req.aim_uncertainty>0.005f ||
-        req.frame-last_frame>8u) {
-      reset(); valid=true; anchor=req.center; radius=req.radius; length=req.length;
-      budget=req.aim_uncertainty; epoch=identity_epoch; generation=request_generation; bullet=bullet_id;
-      world=world_id; nominal=n;
-    } else if (mask && req.frame==last_frame && frame_count>=kHssAimProbesPerTick) return std::nullopt;
-    // In the two independent refined-estimator samples, vertical errors
-    // dominated near steep aim. Use 2.5..3.5 cm horizontally, 2.5..6 cm
-    // vertically. The original conservative guard is retained.
-    const f32 blend=std::clamp((budget-0.025f)/0.065f,0.0f,1.0f);
-    const f32 h=0.025f+0.010f*blend, v=0.025f+0.035f*blend;
-    const Vec3 offsets[]={ {0,v,0},{0,-v,0},{h,0,0},{-h,0,0},{0,0,h},{0,0,-h} };
-    return anchor+offsets[next];
+  bool begin(const HssOverlapRequest& req,HssAimContact guarded) noexcept {
+    *this={};
+    const auto n=hss_ordered_aim_nominal(guarded);
+    if (req.verify_stored_point || !req.valid() ||
+        n==HssAimContact::Unknown || req.aim_uncertainty<=0) return false;
+    anchor=req.center;
+    samples.nominal=n;
+    const f32 blend=std::clamp((req.aim_uncertainty-0.025f)/0.065f,0.0f,1.0f);
+    h=0.025f+0.010f*blend;
+    v=0.025f+0.035f*blend;
+    return true;
   }
-  void record(u32 frame,HssAimContact outcome) noexcept {
-    if (!valid) return;
-    if (outcome!=HssAimContact::Miss && outcome!=HssAimContact::Clank &&
-        outcome!=HssAimContact::Hookable) outcome=HssAimContact::Unknown;
-    if (!mask || frame!=last_frame) frame_count=0;
-    ++frame_count;
-    outcomes[next]=outcome;
-    mask|=u8(1u<<next);
-    next=u8((next+1u)%6u);
-    last_frame=frame;
+  std::optional<Vec3> next_point() const noexcept {
+    if (samples.nominal==HssAimContact::Unknown || samples.tested>=kHssAimProbesPerTick)
+      return std::nullopt;
+    const Vec3 offsets[]={{0,v,0},{0,-v,0},{h,0,0},{-h,0,0},{0,0,h},{0,0,-h}};
+    return anchor+offsets[samples.tested];
   }
-  HssAimStabilityResult result() const noexcept {
-    HssAimStabilityResult r{};
-    if (!valid) return r;
-    r.nominal=nominal;
-    for (usize i=0;i<outcomes.size();++i) {
-      if (!(mask&(1u<<i))) continue;
-      ++r.tested;
-      if (outcomes[i]==nominal) ++r.matching;
-      switch(outcomes[i]) {
-        case HssAimContact::Miss: ++r.miss; break;
-        case HssAimContact::Clank: ++r.clank; break;
-        case HssAimContact::Hookable: ++r.hookable; break;
-        default: ++r.unknown; break;
-      }
+  void record(HssAimContact outcome) noexcept {
+    if (!next_point()) return;
+    ++samples.tested;
+    if (outcome==samples.nominal) ++samples.matching;
+    switch(outcome) {
+      case HssAimContact::Miss: ++samples.miss; break;
+      case HssAimContact::Clank: ++samples.clank; break;
+      case HssAimContact::Hookable: ++samples.hookable; break;
+      default: ++samples.unknown; break;
     }
-    return r;
   }
 };
 

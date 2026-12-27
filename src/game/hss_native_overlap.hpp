@@ -44,18 +44,9 @@ inline constexpr u32 kHssWorldClosest = 0x1890668;
 using HssCapsuleCtor = void(*)(void*, const Vec4*, const Vec4*, u32, f32) noexcept;
 using HssWorldClosest = void(*)(uptr, const void*, const void*, void*) noexcept;
 
-// Scheduling is separate from geometry and native collision selection.
+// Motion classification still controls smooth one-frame lead, not query rate.
 enum class HssAimCadence : u8 { Steady, Moving, Fast };
-constexpr u32 hss_aim_interval(HssAimCadence cadence) noexcept {
-  switch(cadence) {
-    case HssAimCadence::Moving: return 3;
-    case HssAimCadence::Fast: return 1;
-    default: return 6;
-  }
-}
-constexpr bool hss_aim_sample_offsets(HssAimCadence cadence) noexcept {
-  return cadence==HssAimCadence::Steady;
-}
+constexpr u32 hss_aim_interval(HssAimCadence) noexcept { return 1; }
 
 struct HssOverlapRequest {
   Vec3 center{};
@@ -85,7 +76,7 @@ inline constexpr f32 hss_ordered_aim_uncertainty(f32 sin_pitch) noexcept {
 // Wrap-safe frame comparison. A confirmed point gets one immediate probe
 // per world even if an aim probe ran in the preceding frame.
 constexpr bool hss_overlap_due(const HssOverlapRequest& req, u32 frame, u32 last_aim,
-                               u32 last_actual,u32 aim_interval=3u) noexcept {
+                               u32 last_actual,u32 aim_interval=1u) noexcept {
   return frame-req.frame <= (req.verify_stored_point ? 20u : 2u) &&
     (req.verify_stored_point ? last_actual != req.frame : frame-last_aim >= aim_interval);
 }
@@ -94,7 +85,7 @@ constexpr bool hss_overlap_due(const HssOverlapRequest& req, u32 frame, u32 last
 // a hookable processed pair first while the private list ends with clank.
 // Treat mixed materials as explicitly inconclusive; keep the real
 // post-storage classifier independent.
-enum class HssHitKind : u8 { Unresolved, Self, Other };
+enum class HssHitKind : u8 { Unresolved, Self, Other, WaterVolume };
 struct HssMaterialHit {
   HssHitKind kind = HssHitKind::Unresolved;
   u32 body = 0;
@@ -105,7 +96,7 @@ constexpr HssAimContact hss_classify_materials(std::span<const HssMaterialHit> h
   if (truncated) return HssAimContact::Unknown;
   bool hookable=false, clank=false;
   for (const auto& h : hits) {
-    if (h.kind==HssHitKind::Self) continue;
+    if (h.kind==HssHitKind::Self || h.kind==HssHitKind::WaterVolume) continue;
     if (h.kind!=HssHitKind::Other || !h.flags) return HssAimContact::Unknown;
     const bool can_hook=hss_native_material_hookable(*h.flags);
     hookable |= can_hook;

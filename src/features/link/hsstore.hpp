@@ -7,16 +7,19 @@
 #include "core/math.hpp"
 #include "core/string.hpp"
 #include "game/hookshot.hpp"
+#include "game/hss_native_predictor.hpp"
 #include "game/camera.hpp"
 #include "game/link.hpp"
 #include "game/phive.hpp"
+
+namespace gz::render { struct HssFrame; }
 
 namespace gz::features {
 
 // The predictor never substitutes a raycast or other result when unbound.
 constexpr std::string_view hss_native_wait_label(bool available,bool bound) noexcept {
-  return !available?"HSS aim: native unavailable":
-      !bound?"HSS aim: fire hookshot once to initialize":"";
+  return !available?"native unavailable":
+      !bound?"fire hookshot once to initialize":"";
 }
 
 // The game can preallocate both weapon records. Ownership, not record
@@ -114,7 +117,7 @@ class HsStoreFeature final : public app::Feature {
   bool force_available() const noexcept;
   bool set_storage_available() const noexcept;
   Result<void, game::HookshotError> set_storage_at(Vec3 pos) noexcept;
-  void sync_storage_state(u32 weapon_key, bool stored) noexcept;
+  void sync_storage_state(u32 weapon_key, bool stored, bool preserve_accuracy = false) noexcept;
 
   bool show_overlay = false;
   bool show_hookshot_hitbox = false;
@@ -124,7 +127,13 @@ class HsStoreFeature final : public app::Feature {
   bool show_aim_coordinates = false;
   bool show_aim_confidence = false;
   // Session-only: do not persist verbose investigation logs.
-  bool diagnostic_logging = false;
+  bool log_accuracy = false;
+  bool log_aim_history = false;
+  bool log_aim = false;
+  bool log_contact = false;
+  bool log_transitions = false;
+  bool log_native = false;
+  bool log_rejected_bodies = false;
 
  private:
   enum class Force : u8 { Off, Hit, Load };
@@ -172,15 +181,43 @@ class HsStoreFeature final : public app::Feature {
     std::optional<PendingLoadStorage> pending_load_storage;
   };
 
+  // Read-only trial recording. One ID per shot, with a previous-shot ID
+  // for matching the setup release to its subsequent activation.
+  struct AccuracyAim {
+    Vec3 point{};
+    game::HssAimContact outcome=game::HssAimContact::Unknown;
+    u8 boundary=0;
+    u32 frame=0;
+  };
+  struct AccuracyTrace {
+    uptr rec=0;
+    u32 id=0, previous=0;
+    u8 first_path=0;
+  };
+  std::array<AccuracyTrace,2> accuracy_{};
+  std::array<std::optional<AccuracyAim>,2> accuracy_release_{};
+  std::array<u32,2> accuracy_release_history_{};
+  const char* accuracy_display_held_="unavailable";
+  const char* accuracy_display_contact_="unknown";
+  void fill_status_hud(render::HssFrame& hud) noexcept;
+  u32 accuracy_next_id_=0, accuracy_last_completed_=0;
+  void set_accuracy_logging(bool enabled) noexcept;
+  void accuracy_start(usize i, uptr rec, bool carried) noexcept;
+  void accuracy_finish(usize i) noexcept;
+  void accuracy_abort(usize i, const char* reason) noexcept;
+  void accuracy_mark(const char* outcome) noexcept;
+
   // Aim prediction state is separate from shot tracking and never modifies a live weapon.
   struct AimFrame {
     u32 frame = 0;
+    u32 history_id = 0;
     game::LinkState link_state{};
     std::optional<Vec3> feet{};
     std::optional<game::CameraPose> camera{};
     std::optional<Vec3> estimate{};
     game::HssAimContact prediction = game::HssAimContact::Unknown;
     u8 boundary_mask = 0;
+    std::optional<AccuracyAim> accuracy_display{};
     bool native_bound=false;
     bool aiming=false;
     HssAimWeapon weapon=HssAimWeapon::Unknown;
@@ -188,6 +225,10 @@ class HsStoreFeature final : public app::Feature {
     std::optional<std::array<f32, 12>> weapon_l{};
     std::array<std::optional<game::HookshotAimSample>, 2> weapons{};
   };
+  u32 history_next_id_=0, history_id_=0, history_last_frame_=0;
+  std::optional<Vec3> history_previous_estimate_{};
+  void stop_aim_history() noexcept;
+  void record_aim_history(AimFrame& frame,const game::HssAimQueryTrace& query) noexcept;
   std::optional<AimFrame> aim_previous_{};
   std::optional<AimFrame> aim_last_held_{};
   uptr aim_scene_ = 0;

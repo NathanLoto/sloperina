@@ -529,9 +529,10 @@ std::optional<bool> bullet_contact(const GameEnv& env, uptr bullet, std::optiona
     if (trace && env.build->revision==65536 && mode==1 && !ordered_seen)
       platform::log_printf("HSS ordered live: bullet=%llx selected=0 complete=%u",(unsigned long long)bullet,unsigned(complete && ordered_readable));
   };
+  enum class PairRead { Invalid, WaterVolume, Solid };
   const auto valid_pair = [&](uptr entry) noexcept {
     const uptr pair = env.read_ptr(entry);
-    if (!mapped(env, pair, kPairSize, false)) return false;
+    if (!mapped(env, pair, kPairSize, false)) return PairRead::Invalid;
     const auto tag = env.read_opt<u32>(pair + 0x44);
     // Independent read-only comparison with the actual selector. Do not
     // change the legacy first-pair result or HUD. Only report a winner
@@ -554,6 +555,23 @@ std::optional<bool> bullet_contact(const GameEnv& env, uptr bullet, std::optiona
             unsigned(*ef),unsigned(*pf));
           ordered_seen=true;
         } else ordered_readable=false;
+      }
+    }
+    // The native pair set can report non-solid water before the actual
+    // hookable wall. Retain its raw ordered-live diagnostic above, but
+    // exclude it from the HUD only when the material and volume agree.
+    if (env.build->revision==65536 && env.mem) {
+      const auto ef=env.read_opt<u8>(entry+8);
+      const auto pf=env.read_opt<u16>(pair+0x5c);
+      if (ef && pf && (*ef&1u) && (*pf&0x800u)) {
+        const auto key=env.read_opt<u32>(pair+0x4c);
+        const auto words=env.read_opt<std::array<u32,4>>(pair+0x38);
+        const auto target=env.read_ptr(pair+0x68);
+        if (key && *key==0 && words && hss_water_material(*words) && target &&
+            hss_read_water_volume(*env.mem,env.main_base,target)==HssWaterVolume::Verified) {
+          if (trace) platform::log_printf("HSS live: ignored verified water volume");
+          return PairRead::WaterVolume;
+        }
       }
     }
     if (!first_seen) {
@@ -603,7 +621,7 @@ std::optional<bool> bullet_contact(const GameEnv& env, uptr bullet, std::optiona
         dump_contact_words(env, "target", ptr, 0x80);
       }
     }
-    return true;
+    return PairRead::Solid;
   };
   if (mode == 1 || *linked != 1) {
     const auto count = env.read_opt<u32>(set + (mode == 1 ? 0x08 : 0x0C));
@@ -619,15 +637,18 @@ std::optional<bool> bullet_contact(const GameEnv& env, uptr bullet, std::optiona
       return std::nullopt;
     bool found = false, complete = true;
     for (usize i = 0; i < *count && i < kWalkLimit; ++i) {
-      if (valid_pair(data + i * kEntrySize)) {
-        found = true;
-      } else {
-        complete = false;
-        if (!ordered_seen) ordered_readable=false;
+      switch (valid_pair(data + i * kEntrySize)) {
+        case PairRead::Solid: found=true; break;
+        case PairRead::WaterVolume: break;
+        case PairRead::Invalid:
+          complete=false;
+          if (!ordered_seen) ordered_readable=false;
+          break;
       }
     }
     finish(complete && *count <= kWalkLimit);
-    return found ? std::optional<bool>(true) : std::nullopt;
+    if (found) return true;
+    return complete && *count <= kWalkLimit ? std::optional<bool>(false) : std::nullopt;
   }
 
   const auto offset = env.read_opt<u32>(set + kNodeOffset);
@@ -637,10 +658,14 @@ std::optional<bool> bullet_contact(const GameEnv& env, uptr bullet, std::optiona
   uptr node = env.read_ptr(head + kNext);
   std::array<uptr, kWalkLimit> seen{};
   usize n = 0;
+  bool found = false;
   while (node != head) {
     if (n == seen.size() || node < *offset || !mapped(env, node, 2 * sizeof(uptr), false) ||
-        !mapped(env, node - *offset, kEntrySize, false) || !valid_pair(node - *offset))
+        !mapped(env, node - *offset, kEntrySize, false))
       return std::nullopt;
+    const auto pair=valid_pair(node - *offset);
+    if (pair==PairRead::Invalid) return std::nullopt;
+    found |= pair==PairRead::Solid;
     for (usize i = 0; i < n; ++i)
       if (seen[i] == node)
         return std::nullopt;
@@ -648,7 +673,7 @@ std::optional<bool> bullet_contact(const GameEnv& env, uptr bullet, std::optiona
     node = env.read_ptr(node + kNext);
   }
   finish(true);
-  return n != 0;
+  return found;
 }
 
 bool body_is_suppressed(const GameEnv& env, uptr body) noexcept {
@@ -1428,16 +1453,32 @@ std::optional<HookshotAimSample> read_hookshot_aim(const GameEnv& env, u32 key, 
       s.native_body = body;
       s.native_actor = hook;
     }
-    if (include_diagnostics) {
-      s.bullet_pos = aim_vec(env, bullet + bullet_off::kCurrMotion);
+    // The ready byte may stay clear after a climb or a fall. Read the
+    // live controller's enable/mode in that case even without logging.
+    if (include_diagnostics || !s.ready) {
       s.bullet_enabled = env.read_opt<u32>(bullet + bullet_off::kEnabledFlags);
       s.bullet_mode = env.read_opt<u32>(bullet + bullet_off::kMode);
+    }
+    if (include_diagnostics) {
+      s.bullet_pos = aim_vec(env, bullet + bullet_off::kCurrMotion);
       // Disabled controllers may retain a previous contact list. Don't treat it as live.
       if (s.bullet_enabled && (*s.bullet_enabled & 1u) && s.bullet_mode == kBulletModeHook)
         s.bullet_contact = bullet_contact(env, bullet, s.bullet_hookable);
     }
   }
   return s;
+}
+
+bool hookshot_aim_ready(const HookshotAimSample& s) noexcept {
+  if (s.active || s.state) return false;
+  if (s.ready == 1) return true;
+  // The alternate path requires a validated, disabled Hookshot controller,
+  // not just an idle record. A missing read or enabled Bullet fails closed.
+  // Callers must still establish no held/carried HSS and an eligible aim pose.
+  return s.ready == 0 && s.key == kHookshotKey && s.rec && s.capsule &&
+      s.native_actor && s.native_body && s.native_bullet && s.native_contact_set &&
+      s.bullet_enabled && !(*s.bullet_enabled & 1u) &&
+      s.bullet_mode && *s.bullet_mode == kBulletModeHook;
 }
 
 void trace_hookshot_aim(const HookshotAimSample& s) noexcept {

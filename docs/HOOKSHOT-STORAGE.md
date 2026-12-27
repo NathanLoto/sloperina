@@ -84,17 +84,22 @@ The predictor answers what the contact would be *if the release gives HSS*. It d
 ordinary hookshot shots into HSS, predict where the normally fired hook will travel, or predict
 whether a manual interruption will be timed correctly.
 
-| HSS aim | Meaning |
+| Predicted contact | Meaning |
 |---|---|
-| **success** | The native ordered query at the estimated storage point selects a hookshotable material. |
-| **clank** | The selected material is not hookshotable. |
-| **miss** | No eligible contact is predicted. |
-| **unknown** | No sufficiently current or supported result. |
+| **Contact: hookable** | The native ordered query at the estimated storage point selects a hookshotable material. |
+| **Contact: clank** | The selected material is not hookshotable. |
+| **Contact: no** | No eligible contact is predicted. |
+| **Contact: unknown** | No sufficiently current or supported result. |
 
 The prediction needs a grounded aim with the standard Hookshot. Merely holding it shows
 **aim hookshot**; the first aim before a native query has been recorded shows
-**fire hookshot once to initialize**. The Longshot, Force Load HSS and airborne aiming do not
-use this estimator. The predictor does not run a raycast in those cases.
+**fire hookshot once to initialize**. **waiting for hookshot** means the weapon hasn't passed the idle
+check. Its ready byte can stay clear after
+a point-blank ladder climb or a shot interrupted by falling. The predictor accepts
+that idle record only if the Hookshot's validated native controller is disabled,
+its Bullet mode is the normal Hookshot mode, and the usual no-storage and aim
+conditions hold. No weapon state is changed. Instructions appear without the Contact prefix. The Longshot,
+Force Load HSS and airborne aiming do not use this estimator. The predictor does not run a raycast in those cases.
 
 **show predicted coordinates** displays the estimated stored point. This will be near Link,
 not where the normal shot's reticle points. **show confidence** adds a separate line:
@@ -107,17 +112,81 @@ not where the normal shot's reticle points. **show confidence** adds a separate 
 | **mixed nearby checks** | Nearby samples have different classifications; a small change in pose can change the outcome. |
 | **unavailable** | No safe central prediction. |
 
-The nearby checks are only run while the aim is steady. They are offset by 2.5–3.5 cm horizontally
+**Moving and rotating targets.** A moving or rotating body near the estimated
+storage point can give **Contact: unknown**, even if Link holds his aim steady.
+Once storage is held, **show HSS status** reads the game's live contact set.
+
+The native stationary dispatcher tests both velocities for exact zero. The
+predictor's experimental aim-only tolerance allows the stationary narrow query
+when linear velocity is exactly zero and angular speed is at most 0.00001 rad/s.
+Water Temple hookshot targets reported about 0.0000025 rad/s without accumulating
+any yaw over more than a minute. The result normally stays unknown if the narrow
+query finds contact with that body, the independent overlap finds it, or the
+overlap is truncated. The exception below permits a corroborated clank estimate.
+Exact stored-point diagnostic queries require both velocities to be zero.
+Unsupported worlds and unreadable motion data still give unknown.
+
+For a persistent unknown, see [rejected body logs](#diagnostic-logging).
+
+The Water Temple target's type-8 wrapper contains a raw type-7 shape, as
+confirmed by the in-game logs. Its native material lookup uses a nested
+shape's key decoder and an indexed material table (not the type-9
+compound-child layout). The predictor checks the wrapper, raw type, table
+and live decoder before calling the native lookup; only records returned
+from that table are accepted. A decoded material alone does not establish
+the outcome of an actor-specific contact or a contact found using the
+residual-angular approximation.
+
+For the stationary stone test, a narrow exception permits **Contact: clank**
+with **Confidence: uncertain** when all eligible ordered contacts belong to
+the same type-7 body and share a decoded non-hookable material word, and the
+independent central overlap includes the same selected body and key with no
+conflicting external contacts. The actor-holder cast and collision component
+must match verified native layouts. The native builder uses the normal material
+predicate if the component is absent or its kind is not 1
+(main+0x2FEE818–0x2FEE840); kind 1 can override the material test and is
+still deferred. Special body kind 4 is also excluded. This does not reproduce
+all subsequent actor tag and hit-response logic, and the six offset checks
+are not independently corroborated for this exception. It therefore cannot
+produce a strong or 7/7 confidence result. True moving bodies, hookable
+materials, a missing selected key, other bodies and unreadable metadata remain
+unresolved by this exception. It changes only the pre-fire estimate,
+not stored-HSS detection or the actual shot.
+
+**Water volumes (experimental).** The Kakariko Village and Water Temple logs show
+that the broadphase returns the water body when the hookshot is inside water,
+even when no solid surface intersects the capsule. The live processed pair
+reports material 28 (Water, see COLLISION.md), zero hookshot flags, key 0,
+and the type-11 shape wrapper (main+0x4BCCA38) on an actorless body with
+flags 0x440. The actual shot can still miss, clank or pull on a separate wall.
+Such a volume could give **Contact: unknown** in open water or hide a later solid
+pair on the held readout. The predictor excludes a volume only when the verified default-material getter,
+material record, body identity, shape and flags agree. The independent miss guard
+uses the same test, and the held-contact HUD skips matching live pairs. Water
+material by itself is not sufficient to skip a body; ordinary Water-material
+triangles are not excluded. Unverified shapes keep the original behavior.
+This is a read-only prediction/HUD correction, not a change to game physics.
+The exception needs in-game validation in both maps.
+
+The predictor requests one central query per game frame at all aiming speeds. For an
+eligible, complete result it runs all six nearby checks in that same physics update.
+There is no separate seven-point timer and no reuse of checks from an earlier frame.
+The checks are offset by 2.5–3.5 cm horizontally
 and 2.5–6 cm vertically, depending on the estimate's uncertainty. They test the sensitivity to
 position error; 7/7 is not a guarantee or a measured percentage chance of success. The main
 readout uses the central query rather than the most frequent answer from the seven checks.
 
-The query updates every six frames while steady, every three while moving and every frame while
-moving quickly. A very fast aim change can still outrun the result and give unknown. Holding
+With **mixed nearby checks**, hold the aim and watch **Contact** over several frames.
+The nearby points can disagree even while the central answer stays steady. If the
+answer keeps changing, try moving a little farther from the edge before releasing.
+See [the aim trials](FINDINGS.md#916-hookshot-storage-100-read-live-in-lichii).
+
+The native callback may skip an unavailable or invalid request; stale results are still rejected.
+A very fast aim change can still outrun the result and give unknown. Holding
 L or R for the item menu leaves the last eligible prediction on screen, and closing the menu
 resumes checking. Changing aim or weapon invalidates a result that no longer describes the
 same pose and weapon. Predictions are generally most useful on ordinary stationary surfaces,
-away from boundaries. Moving targets and enemies, in particular, are not fully resolved.
+away from boundaries.
 
 ## Drawing the hookshot hitbox
 
@@ -139,13 +208,83 @@ its own: other contacts, their order and actor behaviour also matter.
 
 ## Diagnostic logging
 
-**HSS diagnostic logging** is for gathering detailed HSS traces, not needed for regular
-practice. With it off, the log still records storage and contact changes, shot results,
-synthetic storage writes and native initialization failures. With it on, the additional
-aim, material, contact, overlap, confidence and transition traces are available. When the
-predictor is enabled, it can also make diagnostic comparisons at confirmed stored points to
-separate collision-query errors from estimation errors. Turning logging off disables those
-extra comparisons, not the actual predictor.
+**HSS diagnostic logging** (Link > Scene interaction) is a submenu of independent,
+session-only switches. With all off, the log still records ordinary storage/contact
+changes, shot results and native initialization failures.
+
+- **accuracy trials**: one numbered record per shot, including the HUD immediately before
+  the shot, any recent pre-fire prediction and confidence, stored position, and whether the
+  first observed flight state was outward flight or direct pull.
+- **aim history logs**: while aiming at a fresh storage setup, records every distinct game
+  frame's camera pitch/yaw, Link's feet, both weapon bone positions, estimated point and
+  movement, displayed contact/confidence, query centre/age/drift, batch status and counts
+  of matching and different surrounding probes. Links the segment to the setup shot ID.
+  Enable together with accuracy trials; leave native collision logs off for normal tests.
+- **aim and pose logs**: release pose, weapon data and estimated versus actual stored point.
+- **held contact logs**: additional live contact and shape details.
+- **storage transition logs**: controller changes, including across area loads.
+- **native collision logs**: verbose native physics queries, material and exact stored-point
+  comparisons. Not needed for accuracy trials.
+- **rejected body logs**: focused motion-validation failures from the central ordered
+  query. Reports the body ID, exact velocity reads/flags, best-effort actor name,
+  shape candidate vtables, the full copied 3x4 transform, raw body bounds and the
+  preceding unordered overlap's matching-hit count. At most two distinct bodies
+  per central query are copied; repeated IDs are logged at 15-frame intervals.
+  No new native query or geometry accessor is called on rejected bodies, and
+  prediction decisions remain unchanged. The bounds' float interpretation and
+  shape candidate are diagnostic only, not validated collision geometry. An
+  unordered overlap with no matching hit is not permission to skip the body.
+  Enable this alone (optionally with aim history) near a persistent unknown surface.
+  For a sampled direct contact with a type-8 wrapper, `HSS mesh contact` records
+  the raw type, native shape key, decoded material, whether it matches the
+  ordered contact, and the actor/motion gates. `HSS mesh lookup` gives the
+  nested shape type, material count and lookup gate (0 not attempted; 1
+  shape; 2 key; 3 metadata; 4 table; 5 inner shape; 6 dispatcher; 7 returned
+  record; 8 complete). A material-only match is not a confirmed prediction.
+  The `HSS rejected transform` line gives the row-major rotation and translation
+  as twelve exact IEEE-754 float words, plus the frame, body ID, binding epoch,
+  and rigid-transform validation result. Compare samples of the same body and
+  epoch over time to distinguish actual orientation changes from residual
+  angular velocity. This samples the collision pose, not a proven center of mass.
+  It only samples bodies rejected by motion validation.
+  The same option logs `HSS angular tolerance` for central queries that passed
+  the experimental angular gate, including any later rejection or contact veto.
+  `HSS stationary contact` identifies the selected residual mesh: `actorRoute`
+  is 0 unknown, 1 no component, 2 material kind, 3 override kind, 4 special
+  body, 5 unverified holder, 6 unverified actor lifetime, 7 unreadable body
+  metadata, 8 unverified component, 9 unreadable kind, or 10 changed identity.
+  `candidate` means all eligible ordered pairs passed the material/actor gate;
+  `accepted` means the independent central overlap also agreed.
+
+For an accuracy test, turn on the two HSS displays, initialize the predictor with a normal
+shot, then enable **accuracy trials** alone. Aim, obtain HSS, wait for the held contact to
+settle, and fire again without moving or changing areas. Once that shot ends, open
+**mark last accuracy shot** and select the independently observed outcome: hookable (pull
+from storage), clank, or no contact. Select **observed no HSS** for an ordinary shot known
+not to use stored HSS, and **discard last trial** for ambiguous tests. Do not use the HUD's
+label as the observation. Mark the activation shot, not the setup shot, before firing
+again. The game can distinguish direct pull from outward flight, but outward flight by
+itself does not distinguish a clank from no contact. Unmarked shots are not included in
+three-class accuracy or presence accuracy; a separate automatic two-class check compares
+first flight state to the reported contact, restricted to detected storage.
+
+Run `python3 tools/replay_hss_accuracy.py path/to/log.txt` (multiple logs may be passed)
+to get separate presence, held contact, and predictor scores, a confidence breakdown,
+and coverage (unknown/unavailable results are not counted as correct or incorrect).
+When aim history is available, the replay also compares the final prediction, most frequent
+contact, highest-confidence contact (an experimental rank, not a probability) and last
+three-frame stable contact. It considers only a contiguous suffix before release within
+0.02° of both final camera angles and 1 mm of final Link position, without filtering out
+weapon-bone or estimator motion. The first 15 stationary frames are discarded;
+at least three remaining frames are required. Adjust this analysis-only period with
+`--settle-frames N`. Each scored setup contributes once to the combination of
+confidence levels shown after settling, using the actual last pre-fire forecast.
+Unavailable confidence is tracked separately, not treated as a confidence level.
+A tie for most frequent contact is unclassified.
+The replay links the setup and activation by shot ID, excludes incomplete/discarded
+shots and skips cross-map pairs. Do not mix accuracy trials involving movement between
+setup and activation with stationary wall tests; the current display may legitimately
+change with the world, while the predictor describes the setup.
 
 ## Source and verification
 
@@ -189,8 +328,8 @@ patches together: the module checks the observer patch ABI.
 - Compare cyan live, green stored and amber predicted capsules, including aiming at a wall
   from different directions. Check the original hook marker, menu layout, input display
   and other overlays still work.
-- Toggle diagnostic logging, check that detailed traces are absent when off and that the
-  predictor still runs. Restart and verify that display settings are retained while the
+- Toggle each diagnostic group independently; verify accuracy trials can be recorded and
+  labeled without verbose traces, and the predictor still runs with logging off. Restart and verify that display settings are retained while the
   force modes and diagnostics return to off.
 
 These checks distinguish actual shot behaviour from a predicted contact. Neither agreement

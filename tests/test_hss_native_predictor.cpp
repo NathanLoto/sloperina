@@ -191,10 +191,11 @@ void test_private_overlap() {
   // per world, expires after twenty frames, and still obeys frame wrap.
   req.frame=100;
   assert(hss_overlap_due(req,100,97,~0u));
-  assert(!hss_overlap_due(req,100,97,~0u,kHssOrderedAimInterval));
-  assert(hss_overlap_due(req,100,94,~0u,kHssOrderedAimInterval));
-  assert(!hss_overlap_due(req,100,98,~0u));
-  assert(!hss_overlap_due(req,100,99,~0u));
+  assert(!hss_overlap_due(req,100,100,~0u,kHssOrderedAimInterval));
+  assert(hss_overlap_due(req,100,99,~0u,kHssOrderedAimInterval));
+  assert(hss_overlap_due(req,100,98,~0u));
+  assert(hss_overlap_due(req,100,99,~0u));
+  assert(!hss_overlap_due(req,100,100,~0u));
   assert(!hss_overlap_due(req,103,70,~0u));
   req.verify_stored_point=true;
   assert(hss_overlap_due(req,100,99,~0u));
@@ -237,6 +238,14 @@ void test_private_overlap() {
   assert(hss_classify_materials(reversed,false)==Result::Unknown);
   assert(hss_classify_materials(std::span{hits}.first(1),false)==Result::Miss);
   assert(hss_classify_materials({},false)==Result::Miss);
+  const std::array<HssMaterialHit,3> water{{
+    {Kind::WaterVolume,4,{}},{Kind::Other,2,0x100u},{Kind::Other,3,0u}}};
+  assert(hss_classify_materials(std::span{water}.first(1),false)==Result::Miss);
+  assert(hss_classify_materials(std::span{water}.first(2),false)==Result::Hookable);
+  assert(hss_classify_materials(water,false)==Result::Mixed);
+  auto water_clank=water; water_clank[1].flags=0u;
+  assert(hss_classify_materials(water_clank,false)==Result::Clank);
+  assert(hss_classify_materials(water_clank,true)==Result::Unknown);
   assert(hss_guard_miss(Result::Miss,HssMissGuard::Clear,false)==Result::Miss);
   assert(hss_guard_miss(Result::Miss,HssMissGuard::NearSurface,false)==Result::Near);
   assert(hss_guard_miss(Result::Miss,HssMissGuard::Unresolved,false)==Result::Unknown);
@@ -429,7 +438,7 @@ struct NarrowMemory final : platform::IMemory {
     assert(false); return Err(platform::MemError::NoPermission);
   }
 };
-enum class NarrowMock { Inline, Grow, Oversize, BadCount, BadGuard, SkipRelease, BadContext, Alias };
+enum class NarrowMock { Inline, Empty, Grow, Oversize, BadCount, BadGuard, SkipRelease, BadContext, Alias };
 NarrowMock narrow_mock=NarrowMock::Inline;
 unsigned narrow_calls=0,narrow_releases=0,narrow_frees=0;
 usize narrow_free_size=0;
@@ -472,7 +481,7 @@ void mock_narrow_query(void* context,const void* query,const void* source,uptr s
     assert(load_le<uptr>(c+0x20)==reinterpret_cast<uptr>(c+0x30) &&
       load_le<u32>(c+0x2c)==0x8000000a && load_le<uptr>(c+0x670)==narrow_world &&
       load_le<u64>(c+0x678)==narrow_id && load_le<u32>(c+0x680)==(second?0x01000001u:1u));
-    auto count=second?2:1;
+    auto count=narrow_mock==NarrowMock::Empty?0:second?2:1;
     if ((second || narrow_mock==NarrowMock::Alias) && (narrow_mock==NarrowMock::Grow ||
         narrow_mock==NarrowMock::Oversize || narrow_mock==NarrowMock::Alias)) {
       count=narrow_mock==NarrowMock::Oversize?33:12;
@@ -572,6 +581,337 @@ struct RouteMemory final:platform::IMemory {
     assert(false); return Err(platform::MemError::NoPermission);
   }
 };
+void test_water_volume() {
+  RouteMemory m;
+  using V=HssWaterVolume;
+  constexpr uptr base=0x10000000, wrapper=0x14000, shape=0x15000,
+      record=0x16000, holder=0x17000, vt=base+kHssWaterShapeVt;
+  auto read=[&]() { return hss_read_water_volume(m,base,wrapper,shape); };
+  assert(read()==V::NotCandidate);
+  m.put(wrapper+0x28,shape); m.put(shape,vt);
+  assert(read()==V::Unverified);
+  m.put(wrapper+0x70,u32{0x440}); m.put(wrapper+0x108,uptr{0});
+  m.put(vt+0x10,base+0x3807a50); m.put(vt+0x18,base+0x216e50);
+  m.put(base+0x3807a50,u32{0x52800160}); m.put(base+0x3807a54,u32{0xd65f03c0});
+  m.put(base+0x216e50,u32{0xf9400400}); m.put(base+0x216e54,u32{0xd65f03c0});
+  m.put(shape+8,record);
+  assert(read()==V::Unverified);
+  m.put(record,std::array<u32,4>{28,0,0,0});
+  assert(read()==V::Verified);
+  assert(hss_read_water_volume(m,base,wrapper,shape+8)==V::NotCandidate);
+  m.put(record,std::array<u32,4>{28,0,0,0x1000}); assert(read()==V::OtherMaterial);
+  m.put(record,std::array<u32,4>{7,0,0,0}); assert(read()==V::OtherMaterial);
+  m.put(record,std::array<u32,4>{28,0,0,0});
+  m.put(wrapper+0x70,u32{0x44c}); assert(read()==V::Unverified);
+  m.put(wrapper+0x70,u32{0x440}); m.put(wrapper+0x108,holder);
+  assert(read()==V::Unverified);
+  m.put(holder+8,uptr{0x20000}); assert(read()==V::Unverified);
+  m.put(holder+8,uptr{0}); assert(read()==V::Verified);
+  m.put(base+0x216e50,u32{0}); assert(read()==V::Unverified);
+  m.put(base+0x216e50,u32{0xf9400400});
+  m.put(shape,base+0x4bcc908); assert(read()==V::NotCandidate);
+  m.put(shape,vt);
+  // Exercise the real target-reader route, including full identity.
+  constexpr uptr body=0x18000, identity=0x19000, world=0x1a000,
+      world_holder=0x1b000, manager=0x1c000, config=0x1d000, physics=0x1e000;
+  constexpr u64 id=0x8000000001000031ull;
+  m.put(wrapper+0x70,u64{0x302900000440ull});
+  m.put(wrapper+0xe0,Vec3{}); m.put(wrapper+0xec,Vec3{});
+  m.put(wrapper+0x38,uptr{0}); m.put(wrapper+0x78,identity);
+  m.put(identity+8,id); m.put(body+0x58,u32(id)); m.put(body+0xb8,wrapper);
+  m.put(base+0x4c18258,world_holder); m.put(world_holder,manager);
+  m.put(manager+0xc0,config); m.put(config+0xc8,physics); m.put(physics+0xe0,world);
+  const HssOrderedBodyApi bodies{.world=world};
+  const HssNativeShapeRef source{};
+  const auto get_shape=+[](uptr w) noexcept -> uptr {assert(w==wrapper); return shape;};
+  auto target_trace=[&]() {
+    HssTargetTrace trace{};
+    assert(!hss_read_ordered_target(m,base,bodies,source,id,body,wrapper,get_shape,trace));
+    return trace;
+  };
+  auto t=target_trace();
+  assert(t.detail==HssTargetDetail::WaterVolume && t.water_check==V::Verified);
+  m.put(identity+8,id+1);
+  t=target_trace();
+  assert(t.detail!=HssTargetDetail::WaterVolume && t.water_check==V::Unverified);
+  m.put(identity+8,id); m.put(record,std::array<u32,4>{28,0,0,0x1000});
+  t=target_trace();
+  assert(t.detail!=HssTargetDetail::WaterVolume && t.water_check==V::OtherMaterial);
+  std::puts("hss water volume: exact shape, actor, material, fingerprint and identity guards passed");
+}
+
+void test_stationary_clank() {
+  using R=HssActorRoute;
+  using A=HssAimContact;
+  using S=HssPipelineStatus;
+  RouteMemory mem;
+  constexpr uptr base=0x10000000, wrapper=0x21000, holder=0x23000, actor=0x24000,
+      components=0x25000, component=0x26000, metadata=0x27000;
+  const auto route=[&]() {return hss_read_actor_material_route(mem,base,wrapper,holder,actor);};
+  assert(!route().material_only());
+  mem.put(wrapper+0x108,holder); mem.put(holder+8,actor);
+  mem.put(holder,base+0x4b0cd10); mem.put(base+0x4b0cd10,base+0xb19990);
+  mem.put(base+0x4b0cd18,base+0x30108c0);
+  mem.put(base+0xb199b8,u32{0xeb09003f});
+  mem.put(base+0x2fee818,u32{0xf9413908});
+  mem.put(base+0x2fee83c,u32{0x7100041f});
+  assert(route().route==R::LifetimeUnverified);
+  mem.put(actor+0x2c,u32{3}); mem.put(actor+0x1b8,i32{1});
+  assert(route().route==R::BodyMetadataUnreadable);
+  mem.put(wrapper+0x150,metadata); mem.put(metadata+8,u32{4});
+  assert(route().route==R::SpecialBody && !route().material_only());
+  mem.put(metadata+8,u32{0});
+  assert(route().route==R::ComponentUnverified);
+  mem.put(actor+off::kActorComponents,uptr{0});
+  assert(route().route==R::NoComponent && route().material_only());
+  mem.put(actor+off::kActorComponents,components);
+  mem.put(components+0x130,uptr{0});
+  assert(route().route==R::NoComponent);
+  mem.put(components+0x130,component);
+  mem.put(component,base+0x4ae2188);
+  mem.put(base+0x4ae2188,base+0x919b30);
+  mem.put(base+0x4c20df0,base+0x919b30);
+  mem.put(base+0x50f818,u32{0xb9402800});
+  assert(route().route==R::KindUnreadable);
+  mem.put(component+0x28,u32{1});
+  assert(route().route==R::OverrideKind && route().kind_plus_one==2 && !route().material_only());
+  mem.put(component+0x28,u32{6});
+  assert(route().route==R::MaterialKind && route().kind_plus_one==7 && route().material_only());
+  mem.put(component+0x28,u32{0});
+  assert(route().route==R::MaterialKind && route().kind_plus_one==1);
+  mem.put(holder+8,uptr{0});
+  assert(route().route==R::IdentityChanged);
+  mem.put(holder+8,actor);
+  mem.put(holder,base+0x4b3b980);
+  mem.put(base+0x4b3b980,base+0xb19990);mem.put(base+0x4b3b988,base+0x30108c0);
+  assert(route().material_only());
+
+  HssOrderedPipelineResult r{};
+  r.status=S::Complete;r.approximate_contact=true;r.stationary_clank_candidate=true;
+  HssOrderedContact p{};
+  p.body_id=0x800000000100032dull;p.target_key=0x277fffffu;
+  p.entry_flags=1;p.pair_flags=0x800;p.deferred_actor=true;
+  p.target_material=0u;p.residual_mesh=true;p.actor_route=route();
+  r.selected=p;r.observe(p);
+  std::array<HssHitBytes,2> raw{};
+  store_le<u32>(raw[0].data()+0x68,p.target_key);
+  store_le<u32>(raw[1].data()+0x68,0x41ffffff);
+  std::array<HssMaterialHit,2> hits{{{HssHitKind::Other,u32(p.body_id),0u},
+                                     {HssHitKind::Other,u32(p.body_id),0u}}};
+  const auto confirm=[&](bool truncated=false,bool exact=false) {
+    return hss_confirm_stationary_clank(r,raw,hits,truncated,exact);
+  };
+  assert(r.material_outcome()==A::Unknown && r.unresolved_pair && confirm());
+  assert(!confirm(true) && !confirm(false,true));
+  assert(!hss_confirm_stationary_clank(r,{}, {},false,false));
+  assert(!hss_confirm_stationary_clank(r,raw,std::span<const HssMaterialHit>{hits}.first(1),false,false));
+  hits[1].flags=0x100u;assert(!confirm());
+  hits[1].flags.reset();assert(!confirm());
+  hits[1].flags=0u;hits[1].body++;assert(!confirm());
+  hits[1].body--;hits[1].kind=HssHitKind::Unresolved;assert(!confirm());
+  hits[1].kind=HssHitKind::Self;assert(confirm());
+  store_le<u32>(raw[0].data()+0x68,p.target_key+1);assert(!confirm());
+  store_le<u32>(raw[0].data()+0x68,p.target_key);
+  r.selected->actor_route={R::OverrideKind,2};assert(!confirm());
+  r.selected=p;
+  r.stationary_clank_candidate=false;assert(!confirm());
+  r.stationary_clank_candidate=true;
+  auto other=p;other.target_material=0x1100u;assert(!hss_stationary_clank_pair(other,p));
+  other=p;other.residual_mesh=false;assert(!hss_stationary_clank_pair(other,p));
+  other=p;other.body_id++;assert(!hss_stationary_clank_pair(other,p));
+  other=p;other.target_material.reset();assert(!hss_stationary_clank_pair(other,p));
+  r.agreed_stationary_clank=confirm();
+  assert(r.material_outcome()==A::NearClank);
+  assert(hss_ordered_aim_label(r.material_outcome())=="Contact: clank");
+  assert(hss_ordered_aim_confidence_label(r.material_outcome(),0)=="Confidence: uncertain");
+  assert(hss_ordered_aim_outcome(r,HssMissGuard::NotRun)==A::NearClank);
+  r.status=S::TargetRejected;assert(r.material_outcome()==A::Unknown);
+  std::puts("hss stationary mesh: actor material route, independent key agreement, mixed/rejected contact vetoes passed");
+}
+
+void test_rejected_motion_diagnostics() {
+  RouteMemory mem;
+  constexpr uptr base=0x10000000, body=0x20000, wrapper=0x21000,
+      identity=0x22000, holder=0x23000, actor=0x24000,
+      name=0x25000, shape=0x26000;
+  constexpr u64 id=0x8000000001000177ull;
+  using R=HssMotionRejection;
+  // Match the actual failure in the windmill log, including a nonzero
+  // angular vector in the alternate motion field layout.
+  auto m=hss_read_target_motion(mem,wrapper);
+  assert(m.reason==R::FlagsUnreadable && !m.stationary());
+  mem.put(wrapper+0x70,u64{0x84a0});
+  m=hss_read_target_motion(mem,wrapper);
+  assert(m.reason==R::UnsupportedWorld && m.flags_read && !m.linear_read);
+  mem.put(wrapper+0x70,u64{0x8480});
+  m=hss_read_target_motion(mem,wrapper);
+  assert(m.reason==R::LinearUnreadable && m.vector_offset==0xe0);
+  mem.put(wrapper+0xe0,Vec3{});
+  m=hss_read_target_motion(mem,wrapper);
+  assert(m.reason==R::AngularUnreadable && m.linear_read);
+  mem.put(wrapper+0xec,Vec3{});
+  assert(hss_native_stationary_target(mem,wrapper));
+  mem.put(wrapper+0xec,Vec3{0,0.125f,0});
+  m=hss_read_target_motion(mem,wrapper);
+  assert(m.reason==R::Moving && !m.stationary() && m.angular_read && m.angular.y==0.125f);
+  // The normal target validation still refuses this body before any
+  // accessor call. Capture the exact motion evidence used by the guard.
+  HssTargetTrace trace{};
+  HssTargetMotion rejection{};
+  const auto never_shape=+[](uptr) noexcept -> uptr {assert(false);return 0;};
+  assert(!hss_read_ordered_target(mem,base,{}, {},id,body,wrapper,never_shape,trace,&rejection));
+  assert(trace.detail==HssTargetDetail::Motion && rejection.reason==R::Moving &&
+      rejection.angular.y==0.125f && trace.flags==0x8480u);
+  // The measured Water Temple residual passes only the aim approximation.
+  mem.put(wrapper+0xec,Vec3{-1.67e-10f,2.5277252e-6f,-1.36e-8f});
+  const auto tiny=hss_read_target_motion(mem,wrapper);
+  assert(!tiny.stationary() && tiny.residual_angular() &&
+         !hss_native_stationary_target(mem,wrapper));
+  trace={};
+  assert(!hss_read_ordered_target(mem,base,{}, {},id,body,wrapper,never_shape,trace,&rejection));
+  assert(trace.detail==HssTargetDetail::Motion && !trace.angular_tolerance_used);
+  trace={};
+  assert(!hss_read_ordered_target(mem,base,{}, {},id,body,wrapper,never_shape,trace,&rejection,true));
+  assert(trace.detail==HssTargetDetail::World && trace.angular_tolerance_used &&
+         trace.tolerated_angular.y==tiny.angular.y);
+  mem.put(wrapper+0xe0,Vec3{0,-0.49987793f,0});
+  assert(!hss_read_target_motion(mem,wrapper).residual_angular());
+  mem.put(wrapper+0xe0,Vec3{0,1.0e-12f,0});
+  assert(!hss_read_target_motion(mem,wrapper).residual_angular());
+  mem.put(wrapper+0xe0,Vec3{});
+  mem.put(wrapper+0xec,Vec3{6e-6f,6e-6f,6e-6f});
+  assert(!hss_read_target_motion(mem,wrapper).residual_angular()); // vector norm
+  mem.put(wrapper+0xec,Vec3{5e-6f,5e-6f,5e-6f});
+  assert(hss_read_target_motion(mem,wrapper).residual_angular());
+  mem.put(wrapper+0xec,Vec3{0,kHssResidualAngularLimit,0});
+  assert(hss_read_target_motion(mem,wrapper).residual_angular());
+  mem.put(wrapper+0xec,Vec3{0,1.001e-5f,0});
+  assert(!hss_read_target_motion(mem,wrapper).residual_angular());
+  mem.put(wrapper+0xec,Vec3{0,0.251f,0});
+  assert(!hss_read_target_motion(mem,wrapper).residual_angular());
+  mem.put(wrapper+0xec,Vec3{0,std::bit_cast<f32>(0x7fc00000u),0});
+  assert(!hss_read_target_motion(mem,wrapper).residual_angular());
+  mem.put(wrapper+0xec,Vec3{0,std::bit_cast<f32>(0x7f800000u),0});
+  assert(!hss_read_target_motion(mem,wrapper).residual_angular());
+  mem.put(wrapper+0x70,u64{0x84a0});
+  assert(!hss_read_target_motion(mem,wrapper).residual_angular());
+  // The exact central preflight can veto but never supply a prediction.
+  HssOverlapResult overlap{};
+  assert(hss_residual_overlap_conflict(overlap,id));
+  overlap.status=HssOverlapResult::Status::Complete;
+  assert(!hss_residual_overlap_conflict(overlap,id));
+  overlap.count=1; store_le<u32>(overlap.all[0].data()+0x58,u32(id)+1);
+  assert(!hss_residual_overlap_conflict(overlap,id));
+  store_le<u32>(overlap.all[0].data()+0x58,u32(id));
+  assert(hss_residual_overlap_conflict(overlap,id));
+  overlap.count=0; overlap.truncated=true;
+  assert(hss_residual_overlap_conflict(overlap,id));
+  // Restore the original diagnostic case for the snapshot assertions.
+  mem.put(wrapper+0x70,u64{0x8480});mem.put(wrapper+0xec,Vec3{0,0.125f,0});
+  rejection=hss_read_target_motion(mem,wrapper);
+  // Wrong/missing identity must not follow further pointers.
+  assert(!hss_snapshot_rejected_motion(mem,base,id,body,wrapper,rejection).identity_valid);
+  mem.put(body+0x58,u32(id)); mem.put(body+0xb8,wrapper);
+  mem.put(wrapper+0x78,identity); mem.put(identity+8,id);
+  mem.put(wrapper,base+0x4bcc000); mem.put(wrapper+0x28,shape);
+  mem.put(shape,base+0x4bcc908);
+  // A small Y rotation: preserve the off-diagonal terms exactly, even
+  // when a decimal log rounded to six places would lose them.
+  Mat34 pose{}; pose.m[0][3]=1.25f;pose.m[1][3]=2.5f;pose.m[2][3]=3.75f;
+  pose.m[0][2]=1.25e-7f;pose.m[2][0]=-1.25e-7f;
+  const auto missing_pose=hss_snapshot_rejected_motion(mem,base,id,body,wrapper,rejection);
+  assert(missing_pose.identity_valid && !missing_pose.transform_read && !missing_pose.transform_rigid);
+  mem.put(wrapper+0x80,pose);
+  const std::array<u32,6> bounds{1,2,3,4,5,6};mem.put(body+0x60,bounds);
+  mem.put(wrapper+0x108,holder);mem.put(holder+8,actor);mem.put(actor+off::kActorName,name);
+  std::array<char,47> text{};std::memcpy(text.data(),"TestMovingActor",15);mem.put(name,text);
+  auto snapshot=hss_snapshot_rejected_motion(mem,base,id,body,wrapper,rejection);
+  assert(snapshot.identity_valid && snapshot.position_read && snapshot.position.x==1.25f);
+  assert(snapshot.transform_read && snapshot.transform_rigid);
+  for (usize row=0;row<3;++row)
+    for (usize col=0;col<4;++col)
+      assert(snapshot.transform_words[row*4+col]==std::bit_cast<u32>(pose.m[row][col]));
+  assert(snapshot.transform_words[2]==std::bit_cast<u32>(1.25e-7f) &&
+         snapshot.transform_words[8]==std::bit_cast<u32>(-1.25e-7f));
+  assert(snapshot.aabb_read && snapshot.aabb_words==bounds);
+  assert(snapshot.actor_status==3 && std::string_view(snapshot.actor_name.data())=="TestMovingActor");
+  assert(snapshot.wrapper_vt==0x4bcc000 && snapshot.shape_candidate_vt==0x4bcc908 &&
+      snapshot.raw_shape_vt==0);
+  pose.m[1][1]=2.0f;
+  mem.put(wrapper+0x80,pose);
+  const auto nonrigid=hss_snapshot_rejected_motion(mem,base,id,body,wrapper,rejection);
+  assert(nonrigid.transform_read && !nonrigid.transform_rigid &&
+         nonrigid.transform_words[5]==std::bit_cast<u32>(2.0f));
+  mem.put(holder+8,uptr{0});
+  assert(hss_snapshot_rejected_motion(mem,base,id,body,wrapper,rejection).actor_status==1);
+  mem.put(identity+8,id+1);
+  assert(!hss_snapshot_rejected_motion(mem,base,id,body,wrapper,rejection).identity_valid);
+  std::puts("hss motion diagnostics: exact rejection, bounded identity/shape/bounds snapshot, no writes or native calls passed");
+}
+
+void test_type7_material_route() {
+  RouteMemory m;
+  constexpr uptr base=0x10000000, wrapper=0x14000, handle=0x15000,
+      hvt=0x16000, raw=0x17000, meta=0x18000, inner=0x19000,
+      table=0x1a000, material=table+0x20, dispatch=0x1b000, fn=base+0x12000;
+  constexpr uptr vt=base+0x4bcc1e0, getter=base+0x3801f80;
+  constexpr uptr global=base+0x4d05260, got=base+0x4c21bd8;
+  constexpr uptr slot=dispatch+7*0x200+0xf8;
+  constexpr u32 key=0x277fffff; // a native contact key from Water Temple
+  m.put(wrapper,vt); m.put(wrapper+0x80,handle);
+  m.put(vt+0x10,base+0x38020c0); m.put(vt+0x18,base+0x216e50);
+  m.put(vt+0x20,base+0x37fd1b0); m.put(vt+0x28,base+0x37fd1c0);
+  m.put(vt+0x60,getter);
+  m.put(getter,u32{0xf9404000}); m.put(getter+4,u32{0xd65f03c0});
+  m.put(base+0x38020c0,u32{0x52800100}); m.put(base+0x38020c4,u32{0xd65f03c0});
+  m.put(handle,hvt); m.put(hvt+0x10,base+0x5836e0); m.put(handle+8,raw);
+  m.put(raw,base+0x482eee8); m.put(raw+0x18,u8{7}); m.put(raw+0x30,meta);
+  m.put(meta+0x18,i32{4}); m.put(meta+0x20,table); m.put(meta+0x28,inner);
+  m.put(inner,base+0x4800000); m.put(inner+0x18,u8{7});
+  m.put(got,global); m.put(global,dispatch); m.put(slot,fn); m.put(fn,u32{0xd65f03c0});
+  m.put(table,std::array<u32,4>{0,0,0,0});
+  m.put(material,std::array<u32,4>{0,0,0,0x1100});
+  auto ref=hss_read_native_shape(m,base,wrapper);
+  assert(ref && ref->mesh_candidate && !ref->material_verified && ref->game_base==base);
+  HssMeshMaterialTrace trace{};
+  const auto lookup=+[](uptr w,const u32* k) noexcept -> uptr {
+    assert(w==wrapper && *k==key); return material;
+  };
+  const auto words=hss_read_material_record(m,lookup,*ref,key,&trace);
+  assert(words && (*words)[3]==0x1100u && trace.gate==HssMeshMaterialGate::Complete &&
+         trace.inner_type_plus_one==8 && trace.table_count==4);
+  // A zero flag word is allowed when the returned material is genuine.
+  m.put(material,std::array<u32,4>{0,0,0,0});
+  assert(hss_read_contact_material(m,lookup,*ref,key)==0u);
+  const auto never=+[](uptr,const u32*) noexcept -> uptr {assert(false); return 0;};
+  const auto rejected=[&](HssMeshMaterialGate gate,u32 k=0x277fffffu) {
+    HssMeshMaterialTrace t{};
+    assert(!hss_read_material_record(m,never,*ref,k,&t) && t.gate==gate);
+  };
+  rejected(HssMeshMaterialGate::Key,~0u);
+  m.put(raw+0x18,u8{9}); rejected(HssMeshMaterialGate::Shape);
+  m.put(raw+0x18,u8{7}); m.put(raw+0x30,uptr{0}); rejected(HssMeshMaterialGate::Metadata);
+  m.put(raw+0x30,meta); m.put(meta+0x18,i32{0}); rejected(HssMeshMaterialGate::Table);
+  m.put(meta+0x18,i32{4}); m.put(meta+0x20,uptr{0}); rejected(HssMeshMaterialGate::Table);
+  m.put(meta+0x20,table); m.put(meta+0x28,uptr{0}); rejected(HssMeshMaterialGate::InnerShape);
+  m.put(meta+0x28,inner); m.put(inner+0x18,u8{0xff}); rejected(HssMeshMaterialGate::InnerShape);
+  m.put(inner+0x18,u8{7}); m.put(got,global+8); rejected(HssMeshMaterialGate::Dispatcher);
+  m.put(got,global); m.put(slot,uptr{0}); rejected(HssMeshMaterialGate::Dispatcher);
+  m.put(slot,fn);
+  const auto fallback=+[](uptr,const u32*) noexcept -> uptr {return wrapper+8;};
+  assert(!hss_read_material_record(m,fallback,*ref,key,&trace) &&
+         trace.gate==HssMeshMaterialGate::ReturnedRecord);
+  const auto out_of_range=+[](uptr,const u32*) noexcept -> uptr {return table+0x40;};
+  assert(!hss_read_contact_material(m,out_of_range,*ref,key));
+  const auto misaligned=+[](uptr,const u32*) noexcept -> uptr {return material+4;};
+  assert(!hss_read_contact_material(m,misaligned,*ref,key));
+  m.put(meta+0x18,i32{2}); assert(!hss_read_contact_material(m,lookup,*ref,key));
+  m.put(meta+0x18,i32{4}); m.put(raw,base+0x482eee0);
+  ref=hss_read_native_shape(m,base,wrapper);
+  assert(ref && !ref->mesh_candidate && !hss_read_contact_material(m,never,*ref,key));
+  std::puts("hss type-7 material: verified shape, native dispatch and material table bounds passed");
+}
+
 void test_ordered_route_binding() {
   RouteMemory m;
   constexpr uptr base=0x10000000, bullet=0x12000,set=0x13000,wrapper=0x14000,
@@ -641,25 +981,20 @@ void test_adaptive_aim() {
   // depend on confidence or a disagreement mask.
   for(auto c:{A::Hookable,A::NearHookable,A::SampledHookable}) {
     assert(hss_ordered_aim_nominal(c)==A::Hookable);
-    assert(hss_ordered_aim_label(c)=="HSS aim: success");
+    assert(hss_ordered_aim_label(c)=="Contact: hookable");
   }
   for(auto c:{A::Clank,A::NearClank,A::SampledClank}) {
     assert(hss_ordered_aim_nominal(c)==A::Clank);
-    assert(hss_ordered_aim_label(c)=="HSS aim: clank");
+    assert(hss_ordered_aim_label(c)=="Contact: clank");
   }
   for(auto c:{A::Miss,A::Near,A::SampledMiss}) {
     assert(hss_ordered_aim_nominal(c)==A::Miss);
-    assert(hss_ordered_aim_label(c)=="HSS aim: miss");
+    assert(hss_ordered_aim_label(c)=="Contact: no");
   }
   for(auto c:{A::Unknown,A::Mixed}) {
     assert(hss_ordered_aim_nominal(c)==A::Unknown);
-    assert(hss_ordered_aim_label(c)=="HSS aim: unknown");
+    assert(hss_ordered_aim_label(c)=="Contact: unknown");
   }
-  assert(hss_aim_without_consensus(A::SampledMiss)==A::Near);
-  assert(hss_aim_without_consensus(A::SampledClank)==A::NearClank);
-  assert(hss_aim_without_consensus(A::SampledHookable)==A::NearHookable);
-  assert(hss_aim_without_consensus(A::Hookable)==A::Hookable);
-  assert(hss_aim_without_consensus(A::Unknown)==A::Unknown);
   assert(hss_ordered_aim_confidence_label(A::SampledHookable,0)=="Confidence: 7/7 checks");
   assert(hss_ordered_aim_confidence_label(A::Hookable,0)=="Confidence: strong estimate");
   assert(hss_ordered_aim_confidence_label(A::NearHookable,0)=="Confidence: uncertain");
@@ -700,11 +1035,9 @@ void test_adaptive_aim() {
   motion.update({-0.06f,0,0},207); assert(motion.lead.len_sq()==0);
   motion.update({-0.14f,0,0},208); assert(motion.lead.len_sq()==0); // abrupt/oversized
   motion.reset(); assert(motion.lead.len_sq()==0);
-  assert(hss_aim_sample_offsets(C::Steady));
-  assert(!hss_aim_sample_offsets(C::Moving) && !hss_aim_sample_offsets(C::Fast));
 
   HssOverlapRequest req{{1,2,3},0.075f,0.2f,100};
-  assert(hss_aim_interval(C::Steady)==6 && hss_aim_interval(C::Moving)==3 &&
+  assert(hss_aim_interval(C::Steady)==1 && hss_aim_interval(C::Moving)==1 &&
       hss_aim_interval(C::Fast)==1);
   for(auto cadence:{C::Steady,C::Moving,C::Fast}) {
     req.aim_cadence=cadence;
@@ -718,65 +1051,59 @@ void test_adaptive_aim() {
     assert(!hss_overlap_due(req,101,100,100,interval));
     req.verify_stored_point=false;
   }
-  std::puts("hss adaptive aim: fixed labels, confidence fallback, hysteresis, rates, freshness and exact request priority passed");
+  std::puts("hss aim: fixed labels, motion lead, one-frame rates, freshness and exact request priority passed");
 }
 
 void test_aim_stability() {
   using A=HssAimContact;
-  HssAimStability window{};
+  using C=HssAimCadence;
+  HssAimBatch batch{};
   HssOverlapRequest q{{1,2,3},0.075f,0.2f,100,false,0.09f};
-  const auto probe=[&](A guarded=A::NearHookable,u32 generation=1) {
-    return window.prepare(q,0x100,0x200,1,generation,guarded);
-  };
-  for (u32 i=0;i<6;++i) {
-    const auto p=probe(); assert(p);
-    if (i==0) assert(dist(*p,q.center+Vec3{0,0.06f,0})<1e-6f);
-    window.record(q.frame,A::Hookable);
-    if ((i+1)%kHssAimProbesPerTick==0) assert(!probe()); // enforce per-frame cap
-    const auto result=window.result();
-    assert(result.tested==i+1 && result.matching==i+1);
-    assert(!result.boundary_mask(A::NearHookable));
-    assert(result.display(A::NearHookable)==(i==5?A::SampledHookable:A::NearHookable));
-    if ((i+1)%kHssAimProbesPerTick==0) q.frame+=6;
+  for (auto motion:{C::Steady,C::Moving,C::Fast}) {
+    q.aim_cadence=motion;
+    assert(batch.begin(q,A::NearHookable));
+    const Vec3 offsets[]={{0,0.06f,0},{0,-0.06f,0},{0.035f,0,0},
+                          {-0.035f,0,0},{0,0,0.035f},{0,0,-0.035f}};
+    for (u32 i=0;i<6;++i) {
+      const auto p=batch.next_point(); assert(p);
+      assert(dist(*p,q.center+offsets[i])<1e-6f);
+      batch.record(A::Hookable);
+      assert(batch.samples.tested==i+1 && batch.samples.matching==i+1);
+      assert(!batch.samples.boundary_mask(A::NearHookable));
+      assert(batch.samples.display(A::NearHookable)==(i==5?A::SampledHookable:A::NearHookable));
+    }
+    assert(!batch.next_point());
+    batch.record(A::Miss);
+    assert(batch.samples.tested==6); // no seventh surrounding probe
+    ++q.frame;
+    q.center.x+=0.02f;
   }
-  // Rolling slot replacement must revoke consensus on disagreement.
-  assert(probe()); window.record(q.frame,A::Miss);
-  assert(window.result().display(A::NearHookable)==A::NearHookable);
-  assert(window.result().miss==1);
-  assert(window.result().boundary_mask(A::NearHookable)==(kHssAimMissBit|kHssAimSuccessBit));
-  assert(!window.result().boundary_mask(A::NearClank));
-  assert(!window.result().boundary_mask(A::Hookable));
-  q.frame+=6;
-  assert(probe()); window.record(q.frame,A::Unknown);
-  assert(window.result().unknown==1 && window.result().matching==4);
-  assert(window.result().boundary_mask(A::NearHookable)==5);
-  assert(probe()); window.record(q.frame,A::Clank);
-  assert(window.result().boundary_mask(A::NearHookable)==7);
-  q.frame+=6; q.center.x+=0.01f;
-  assert(probe()); assert(window.result().tested==0);
-  window.record(q.frame,A::Hookable);
-  q.frame+=6; assert(probe(A::NearHookable,2)); assert(window.result().tested==0);
-  window.record(q.frame,A::Hookable);
-  q.frame+=12; assert(probe(A::NearHookable,2)); assert(window.result().tested==0);
-  window.record(q.frame,A::Hookable);
-  q.frame+=6; assert(probe(A::Near,2)); assert(window.result().tested==0);
-  for (u32 i=0;i<6;++i) {
-    assert(probe(A::Near,2)); window.record(q.frame,A::Miss); q.frame+=6;
-  }
-  assert(window.result().display(A::Near)==A::SampledMiss);
-  assert(window.result().display(A::Unknown)==A::Unknown);
-  assert(window.result().display(A::NearHookable)==A::NearHookable);
-  assert(!probe(A::Clank,2)); assert(!window.valid);
-  assert(probe(A::NearClank,2)); window.record(q.frame,A::Clank);
-  q.aim_cadence=HssAimCadence::Moving; q.frame+=3;
-  assert(!probe(A::NearClank,2)); assert(!window.valid);
-  q.aim_cadence=HssAimCadence::Fast; q.frame+=1;
-  assert(!probe(A::NearClank,2)); assert(!window.valid);
-  q.aim_cadence=HssAimCadence::Steady; q.frame+=6;
-  assert(probe(A::NearClank,2)); window.record(q.frame,A::Clank);
-  q.verify_stored_point=true; q.frame+=6;
-  assert(!probe(A::NearClank,2)); assert(!window.valid);
-  std::puts("hss aim stability: six-point rolling consensus, drift, generation, expiry and refusal passed");
+  // Even the exact same centre starts an independent new batch; no
+  // stale samples from the previous frame can manufacture 7/7 consensus.
+  assert(batch.begin(q,A::Hookable));
+  assert(batch.samples.tested==0);
+  batch.record(A::Miss);
+  assert(batch.samples.display(A::Hookable)==A::Hookable);
+  assert(batch.samples.boundary_mask(A::Hookable)==5);
+  batch.record(A::Unknown);
+  assert(batch.samples.unknown==1);
+  batch.record(A::Clank);
+  assert(batch.samples.boundary_mask(A::Hookable)==7);
+  assert(!batch.samples.boundary_mask(A::NearClank));
+  assert(batch.begin(q,A::Clank));
+  for (u32 i=0;i<6;++i) batch.record(A::Clank);
+  assert(batch.samples.display(A::Clank)==A::SampledClank);
+  assert(batch.begin(q,A::Near));
+  for (u32 i=0;i<5;++i) batch.record(A::Miss);
+  batch.record(A::Unknown);
+  assert(batch.samples.display(A::Near)==A::Near);
+  assert(!batch.samples.boundary_mask(A::Near));
+  assert(!batch.begin(q,A::Unknown));
+  assert(!batch.next_point());
+  q.verify_stored_point=true;
+  assert(!batch.begin(q,A::NearClank));
+  assert(!batch.next_point());
+  std::puts("hss aim batch: six current offsets in every motion state, strong/near agreement, unknown and disagreement passed");
 }
 
 void test_ordered_pipeline() {
@@ -854,21 +1181,29 @@ void test_ordered_pipeline() {
   store_le<u32>(live.data()+0x20,0x00fb0001);
   const HssOverlapRequest req{{11,22,33},0.075f,0.2f,1};
   const HssNativeShapeRef source{0x40000,0x41000,narrow_source,true};
-  bool defer_actor=false,missing=false,reject_second=false,reject_first=false;
+  bool defer_actor=false,missing=false,reject_second=false,reject_first=false,approximate=false,mesh=false,clank_only=false;
+  unsigned water_count=0;
   unsigned callbacks=0;
   auto read=[&](u64 id,uptr body,uptr wrapper,HssTargetTrace& trace)->std::optional<HssPipelineTarget> {
     ++callbacks;
+    if (callbacks<=water_count) {
+      trace.detail=HssTargetDetail::WaterVolume;
+      trace.water_check=HssWaterVolume::Verified;
+      return std::nullopt;
+    }
+    if (approximate) {trace.angular_tolerance_used=true;trace.tolerated_angular={0,2.5e-6f,0};}
     if ((callbacks==2 && reject_second) || (callbacks==1 && reject_first)) {
       trace.detail=HssTargetDetail::Shape; return std::nullopt;
     }
     const auto t=hss_read_narrow_target(mem,narrow_world,body,wrapper,narrow_source,narrow_target);
     if (!t || id!=t->body_id) return std::nullopt;
-    return HssPipelineTarget{*t,{0x50000,0x51000,narrow_target,true},defer_actor};
+    return HssPipelineTarget{*t,{0x50000,0x51000,narrow_target,true,mesh},defer_actor,
+        mesh?HssActorMaterialRoute{HssActorRoute::NoComponent,0}:HssActorMaterialRoute{}};
   };
   auto material=[&](const HssNativeShapeRef& ref,u32 key)->std::optional<u32> {
     if (ref.shape==narrow_source) return 0x1100u; // source is deliberately hookable
     if (missing && key==201) return std::nullopt;
-    return key==201?0x100u:0u;
+    return key==201 && !clank_only?0x100u:0u;
   };
   HssOrderedWorkspace workspace{};
   for (const auto& slot:workspace.pairs)
@@ -887,7 +1222,44 @@ void test_ordered_pipeline() {
   assert(r.status==S::Complete && r.bodies==2 && r.pairs==6 && callbacks==2);
   assert(r.selected && r.selected->target_key==201 && r.material_outcome()==A::Hookable);
   assert(hss_ordered_aim_outcome(r,HssMissGuard::NotRun)==A::Hookable);
+  // The broadphase may contain water alongside an actual wall or alone.
+  // No native narrow query may run on a verified water volume.
+  water_count=1;
+  const auto before_water=narrow_calls;
+  r=run();
+  assert(r.status==S::Complete && r.water_volumes==1 && r.pairs==3 &&
+      r.material_outcome()==A::Hookable && narrow_calls==before_water+1);
+  water_count=2;
+  r=run();
+  assert(r.status==S::Complete && r.water_volumes==2 && r.pairs==0 &&
+      narrow_calls==before_water+1 && r.material_outcome()==A::Miss);
+  assert(hss_ordered_aim_outcome(r,HssMissGuard::Clear)==A::Miss);
+  assert(hss_ordered_aim_outcome(r,HssMissGuard::NearSurface)==A::Near);
+  water_count=0;
+
   assert(hss_ordered_aim_outcome({},HssMissGuard::Clear)==A::Unknown);
+  approximate=true;
+  r=run();
+  assert(r.status==S::Complete && r.angular_tolerated==2 &&
+         r.first_tolerated_body==narrow_id && r.approximate_contact &&
+         r.material_outcome()==A::Unknown);
+  mesh=true; defer_actor=true;
+  r=run(); assert(!r.stationary_clank_candidate); // same body, mixed material
+  clank_only=true;
+  r=run(); assert(r.stationary_clank_candidate && r.selected->residual_mesh &&
+                  r.unresolved_pair && r.material_outcome()==A::Unknown);
+  missing=true; r=run(); assert(!r.stationary_clank_candidate); missing=false;
+  mesh=false; defer_actor=false; clank_only=false;
+  // A tolerated target not contacted by the narrow query need not
+  // poison an otherwise complete result.
+  narrow_mock=NarrowMock::Empty;
+  r=run(); assert(r.status==S::Complete && r.angular_tolerated==2 &&
+                  !r.approximate_contact && r.pairs==0 &&
+                  hss_ordered_aim_outcome(r,HssMissGuard::Clear)==A::Miss);
+  r.approximate_contact=true;
+  assert(hss_ordered_aim_outcome(r,HssMissGuard::Clear)==A::Unknown);
+  approximate=false;narrow_mock=NarrowMock::Inline;
+
   r=run(0); assert(r.status==S::Complete && r.selected->target_key==200 && r.material_outcome()==A::Clank);
   assert(hss_ordered_aim_outcome(r,HssMissGuard::NotRun)==A::Clank);
   missing=true; r=run(); assert(r.status==S::Complete && r.material_outcome()==A::Unknown); missing=false;
@@ -1003,7 +1375,11 @@ int main() {
   test_private_overlap();
   test_ordered_body_query();
   test_stationary_narrow();
+  test_type7_material_route();
   test_ordered_route_binding();
+  test_rejected_motion_diagnostics();
+  test_stationary_clank();
+  test_water_volume();
   test_adaptive_aim();
   test_aim_stability();
   test_ordered_pipeline();

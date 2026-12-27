@@ -1,6 +1,6 @@
 #pragma once
 #include "core/types.hpp"
-#include "game/hss_native_overlap.hpp"
+#include "game/hss_aim_stability.hpp"
 
 namespace gz::game {
 
@@ -11,6 +11,7 @@ struct GameEnv;
 void init_hss_predictor(const GameEnv& env) noexcept;
 // Main-thread logging preference only; does not enable/disable native queries.
 void hss_predictor_set_diagnostic_logging(bool enabled) noexcept;
+void hss_predictor_set_rejected_body_logging(bool enabled) noexcept;
 void hss_predictor_watch(const GameEnv& env, uptr longshot_set, uptr hookshot_set, u32 frame, uptr hookshot_bullet = 0, uptr hookshot_body = 0, uptr hookshot_actor = 0, uptr link = 0) noexcept;
 
 // Main thread: copy only the proposed center and dimensions, never a live shape pointer.
@@ -22,6 +23,19 @@ bool hss_predictor_bound() noexcept;
 bool hss_predictor_available() noexcept;
 // Only a recent AIM result for the same live bullet, world and proposed
 // center can drive the predictor HUD.
-std::optional<HssAimContact> hss_predictor_result(u32 frame, Vec3 center, u8* boundary_mask=nullptr) noexcept;
+// Optional, read-only snapshot of the exact cached result and its acceptance.
+struct HssAimQueryTrace {
+  const char* reason="not_requested";
+  const char* batch="none";
+  bool has_result=false;
+  u32 request_frame=0, native_frame=0, dropped_events=0;
+  Vec3 center{};
+  f32 drift=0,lead=0;
+  HssAimCadence motion=HssAimCadence::Moving;
+  HssAimContact guarded=HssAimContact::Unknown;
+  HssAimStabilityResult samples{};
+};
+std::optional<HssAimContact> hss_predictor_result(u32 frame, Vec3 center,
+    u8* boundary_mask=nullptr,HssAimQueryTrace* trace=nullptr) noexcept;
 
 }  // namespace gz::game

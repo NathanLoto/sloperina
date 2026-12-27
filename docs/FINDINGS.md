@@ -1861,17 +1861,41 @@ and **safety flags** watches read it (`game/safety_mgr.cpp`).
     the current estimate are not safe evidence of a miss. Return unknown. This route has been
     checked for the standard Hookshot while grounded and aiming, not Longshot, airborne setups,
     or the different point used by Force Load HSS.
+- **Moving and rotating bodies:** motion is checked before the narrow test. If a
+  broadphase candidate fails that check, the ordered list is incomplete and the
+  prediction is unknown even if another body produced an eligible contact.
+  See the experimental aim tolerance in
+  [Hookshot storage tools](HOOKSHOT-STORAGE.md#predicting-hss-before-the-shot).
+- **False unknowns in water:** the broadphase can return a non-solid volume and the live
+  pair list can put it ahead of a wall. The ordered query skips verified volumes before
+  the solid narrow test. The private overlap has a separate owner layout, so it needs
+  its own check to keep the same volume from vetoing a miss. The held HUD continues
+  to the next pair. See [Water volumes](HOOKSHOT-STORAGE.md#predicting-hss-before-the-shot)
+  for the observed signature and limits.
+- **Waiting for hookshot:** after a point-blank ladder climb or a fall interrupting a shot,
+  ready can stay 0 on an idle record. For aim only, accept that record with the standard
+  Hookshot's validated Bullet disabled and in Hookshot mode. Active shots, storage and
+  unreadable controller state still rule out this fallback. No write to ready.
 - **Boundaries and confidence:** the nominal label comes from the ordered query at the estimated
-  point. When steady, check six more capsules displaced along ±X, ±Y and ±Z (horizontal offsets
+  point. In the experimental per-frame build, check six more capsules in the same physics
+  update displaced along ±X, ±Y and ±Z (horizontal offsets
   0.025–0.035 m; vertical 0.025–0.060 m, depending on the pitch-derived uncertainty budget).
   They probe how a small error in the estimate affects the contact, not seven independent shots.
   Agreement gives 7/7 checks; differing nearby results give mixed nearby checks. A near or otherwise
   tentative result is uncertain; a resolved central estimate without full corroboration can be
   strong estimate. The main label remains the central result; a majority of surrounding samples
   is not allowed to override it. These labels do not express numerical chances of success.
+- **7/7 trials (experimental):** across five test locations, the last pre-fire contact
+  prediction was correct in 101/102 trials (99.0%) where confidence stayed at 7/7
+  checks after settling.
+- **Mixed trials (experimental):** with mixed nearby checks, a central prediction that stayed
+  the same before release was correct in 67/71 trials (94.4%). Fluctuating predictions were
+  considerably less reliable. This measures the predictor on those setups, not the chance
+  of getting storage or a rule the game uses to select a contact.
 - **Keeping the prediction current:** collision work runs in the game's query context, not in a
-  separate high-frequency polling loop. Use a six-frame interval while steady, three while moving, one
-  while moving fast. Full axial checks run while steady. A one-frame lead is allowed on smooth
+  separate high-frequency polling loop. Request once per game frame at every aiming speed and
+  run the full batch for eligible central results without carrying checks across frames.
+  Native availability, identity and freshness gates still apply. A one-frame lead is allowed on fast, smooth
   successive aim samples; stale/too-distant results are discarded. The contact label and optional
   confidence line are independent so confidence changes alone need not flash the main label.
   While the L/R item menu is open keep the last eligible prediction; bridge up to two game frames

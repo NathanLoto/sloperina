@@ -262,6 +262,11 @@ struct HookshotAimSample {
   std::optional<bool> bullet_hookable{};
 };
 
+// A completed climb/fall can leave the record's ready byte clear even
+// though the live hook controller is idle. This is an aim-only gate, not
+// evidence of storage or permission to modify the weapon.
+bool hookshot_aim_ready(const HookshotAimSample& sample) noexcept;
+
 // Empirical point, not the native animation's future transform.
 // The optional right bone enables the bounded, independently validated
 // two-bone correction; callers without it keep the previous estimate.

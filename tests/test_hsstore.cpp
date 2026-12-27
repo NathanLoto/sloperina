@@ -14,6 +14,7 @@
 #include "game/env.hpp"
 #include "game/gamedata.hpp"
 #include "game/hss_release_pose.hpp"
+#include "game/hss_native_material.hpp"
 #include "game/offsets.hpp"
 #include "platform/input.hpp"
 #include "render/ui_frame.hpp"
@@ -41,6 +42,23 @@ struct Memory final : platform::IMemory {
       const uptr fn=base+0x48d1d0u;
       std::memcpy(out.data(),&fn,sizeof(fn));
       return {};
+    }
+    if (addr!=fail_read && out.size()==sizeof(uptr)) {
+      for (auto [off,fn]:std::array<std::pair<u32,u32>,2>{{
+          {kHssWaterShapeVt+0x10,0x3807a50},{kHssWaterShapeVt+0x18,0x216e50}}}) {
+        if (addr==base+off) {
+          const uptr value=base+fn; std::memcpy(out.data(),&value,sizeof(value)); return {};
+        }
+      }
+    }
+    if (addr!=fail_read && out.size()==sizeof(u32)) {
+      for (auto [off,word]:std::array<std::pair<u32,u32>,4>{{
+          {0x3807a50,0x52800160},{0x3807a54,0xd65f03c0},
+          {0x216e50,0xf9400400},{0x216e54,0xd65f03c0}}}) {
+        if (addr==base+off) {
+          std::memcpy(out.data(),&word,sizeof(word)); return {};
+        }
+      }
     }
     if (addr == fail_read || !is_mapped(addr, out.size(), platform::MemPerm::Read))
       return Err(platform::MemError::Unmapped);
@@ -223,7 +241,9 @@ const app::ToggleData* action(HsStoreFeature& f, std::string_view label,
   ms.reset();
   app::MenuBuilder root(ms, ms.root_page());
   f.on_menu(root);
-  const auto page = root.submenu("link").submenu(submenu).page_id();
+  const auto page = submenu=="HSS diagnostic logging"?
+      root.submenu("link").submenu("scene interaction").submenu(submenu).page_id():
+      root.submenu("link").submenu(submenu).page_id();
   for (const auto& item : ms.page(page)->items)
     if (item.label == label)
       return std::get_if<app::ToggleData>(&item.data);
@@ -570,8 +590,8 @@ void test_diagnostic_logging() {
   f.show_status = true;
   f.show_status_coordinates = true;
   const auto w = weapon(1);
-  const auto toggle = [&]() { return action(f, "HSS diagnostic logging", "scene interaction"); };
-  assert(toggle() && !f.diagnostic_logging);
+  const auto toggle = [&]() { return action(f, "storage transition logs", "HSS diagnostic logging"); };
+  assert(toggle() && !f.log_transitions && !f.log_aim && !f.log_contact && !f.log_native && !f.log_accuracy);
 
   static unsigned detail, contact, obtained, consumed;
   detail = contact = obtained = consumed = 0;
@@ -594,18 +614,94 @@ void test_diagnostic_logging() {
   assert(detail == 0 && contact == 1);
 
   toggle()->write(true);
-  assert(f.diagnostic_logging);
+  assert(f.log_transitions && !f.log_aim && !f.log_contact && !f.log_native && !f.log_accuracy);
   tick(f, w, false, 0);
   expect_hud(f, true, "X: 1.00   Y: 5.00   Z: -9.00", true, false);
   assert(detail > 0 && contact == 1);
 
   toggle()->write(false);
-  assert(!f.diagnostic_logging);
+  assert(!f.log_accuracy && !f.log_transitions && !f.log_contact && !f.log_aim && !f.log_native);
   const auto previous = detail;
   tick(f, w, true, 2);
   assert(!f.storage_held(w.key) && detail == previous && consumed == 1);
   test::fake_log().printed = nullptr;
   std::puts("test_hsstore: diagnostic logging is opt-in, preserves storage and logs contact edges");
+}
+
+void test_accuracy_logging() {
+  setup();
+  HsStoreFeature f;
+  f.show_status=true;
+  const auto w=weapon(1);
+  static unsigned starts,ends,marks,aborts,verbose;
+  starts=ends=marks=aborts=verbose=0;
+  test::fake_log().printed=[](std::string_view line) noexcept {
+    if (line.starts_with("HSS accuracy: START")) {
+      ++starts;
+      if (starts==2) {
+        assert(line.find("previous=1")!=std::string_view::npos);
+        assert(line.find("held=yes contact=no")!=std::string_view::npos);
+      }
+    }
+    if (line.starts_with("HSS accuracy: HUD") && starts==2)
+      assert(line.find("held=yes contact=no")!=std::string_view::npos);
+    if (line.starts_with("HSS accuracy: PREDICT"))
+      assert(line.find("contact=unavailable")!=std::string_view::npos);
+    if (line.starts_with("HSS accuracy: END")) {
+      ++ends;
+      if (ends==1) assert(line.find("held=yes")!=std::string_view::npos);
+      if (ends==2) assert(line.find("path=normal_flight")!=std::string_view::npos);
+    }
+    if (line.starts_with("HSS accuracy: OBSERVED")) {
+      ++marks;
+      assert(line.find("id=2 contact=no")!=std::string_view::npos);
+    }
+    if (line.starts_with("HSS accuracy: ABORT")) ++aborts;
+    if (line.starts_with("HSS transition:") || line.starts_with("HSS live:") ||
+        line.starts_with("HSS aim:")) ++verbose;
+  };
+  auto toggle=[&](bool on) {
+    action(f,"accuracy trials","HSS diagnostic logging")->write(on);
+  };
+  auto mark=[&]() {
+    auto& ms=app::menu_system();
+    ms.reset();
+    app::MenuBuilder root(ms,ms.root_page());
+    f.on_menu(root);
+    const auto page=root.submenu("link").submenu("scene interaction")
+        .submenu("HSS diagnostic logging").submenu("mark last accuracy shot").page_id();
+    for (const auto& item:ms.page(page)->items)
+      if (item.label=="observed no contact") {
+        std::get<app::ActionData>(item.data).fn();
+        return;
+      }
+    assert(false);
+  };
+  tick(f,w,false,0,true);
+  toggle(true);
+  tick(f,w,true,0);
+  arm_live(w,kAfter);
+  const auto set=get<uptr>(w.bullet+0xF0);
+  put<u32>(set+0xA0,1);
+  put<u32>(set+8,0);
+  tick(f,w,false,0);
+  assert(starts==1 && ends==1 && f.storage_held(w.key));
+  // No contact on the display is not evidence that storage is absent.
+  tick(f,w,true,2);
+  tick(f,w,true,3); // a subsequent ordinary pull must not count as direct
+  tick(f,w,false,0,true);
+  assert(starts==2 && ends==2);
+  mark();
+  assert(marks==1 && verbose==0 && mem.writes==0);
+  tick(f,w,true,0);
+  mark(); // no older trial can be labeled while a new shot is in progress
+  assert(marks==1);
+  toggle(false);
+  assert(aborts==1);
+  tick(f,w,false,0,true);
+  assert(ends==2);
+  test::fake_log().printed=nullptr;
+  std::puts("test_hsstore: accuracy trial IDs, first path, manual observation, quiet logging and cancellation");
 }
 
 // Model the real log sequence without enabling verbose logging, touching
@@ -641,7 +737,7 @@ void test_legitimate_load_hss(usize index,bool stale_velocity) {
   f.show_status=true;
   f.show_status_coordinates=true;
   const auto w=weapon(index);
-  assert(!f.diagnostic_logging);
+  assert(!f.log_accuracy && !f.log_transitions && !f.log_contact && !f.log_aim && !f.log_native);
   f.on_frame(false);
   // Cold normal reload and an ordinary flight are not storage, even
   // if the record later retains the normal 0x20 storage permission bit.
@@ -723,6 +819,46 @@ void test_legitimate_load_hss(usize index,bool stale_velocity) {
   tick(f,w,false,0,true);
   expect_hud(f,false);
   assert(mem.writes==0 && moves==0);
+}
+
+void test_water_storage_contact() {
+  setup();
+  HsStoreFeature f;
+  f.show_status=true;
+  const auto w=weapon(0);
+  const auto set=get<uptr>(w.bullet+0xf0);
+  const auto entry=w.rec+0x2700, pair=w.rec+0x2800, wall_pair=pair+0x80,
+      target=w.rec+0x2a00, shape=w.rec+0x2c00, material=w.rec+0x2d00;
+  // Observed live water contact: type-11 shape, flags 0x440, key 0,
+  // material 28. No additional native calls or live state writes.
+  put<u32>(set+0xa0,1); put<u32>(set+8,1); put(set+0x28,entry);
+  put(entry,pair); put<u8>(entry+8,1);
+  put(pair+0x38,std::array<u32,4>{28,0,0,0});
+  put<u32>(pair+0x4c,0); put<u16>(pair+0x5c,0x801);
+  put(pair+0x68,target);
+  put(target+0x28,shape); put<u32>(target+0x70,0x440);
+  put<uptr>(target+0x108,0);
+  put(shape,mem.base+kHssWaterShapeVt); put(shape+8,material);
+  put(material,std::array<u32,4>{28,0,0,0});
+  tick(f,w,true,0);
+  arm_live(w,kAfter);
+  tick(f,w,false,0);
+  expect_hud(f,true,{},true,false);
+  assert(f.storage_held(w.key) && mem.writes==0);
+  put<u32>(set+8,2); put(entry+0x10,wall_pair);
+  put<u32>(wall_pair+0x44,0x1000);
+  tick(f,w,false,0);
+  expect_hud(f,true,{},true,true,false,true);
+  put<u32>(wall_pair+0x44,0);
+  tick(f,w,false,0);
+  expect_hud(f,true,{},true,true,false,false);
+  // A solid body with Water material, but without the volume shape,
+  // must not be silently removed from the contact display.
+  put<u32>(set+8,1); put(shape,mem.base+0x4bcc908);
+  tick(f,w,false,0);
+  expect_hud(f,true,{},true,true,false,false);
+  assert(mem.writes==0);
+  std::puts("test_hsstore: water volume only, water plus hookable or clank, ordinary material retained");
 }
 
 enum class RejectLegitimateLoad { NoSave, NormalFlight, WrongPoint, Moved, Disabled, Scene, Restore, Timeout };
@@ -1414,10 +1550,10 @@ void test_native_initialization() {
   assert(hss_aim_weapon(-1,-1,P::Present)==W::Unknown);
   assert(hss_aim_weapon(-1,-1,P::Absent)==W::Hookshot);
   assert(hss_aim_weapon(-1,-1,P::Unknown)==W::Unknown);
-  assert(hss_native_wait_label(true,false)=="HSS aim: fire hookshot once to initialize");
+  assert(hss_native_wait_label(true,false)=="fire hookshot once to initialize");
   assert(hss_native_wait_label(true,true).empty());
-  assert(hss_native_wait_label(false,false)=="HSS aim: native unavailable");
-  assert(hss_native_wait_label(false,true)=="HSS aim: native unavailable");
+  assert(hss_native_wait_label(false,false)=="native unavailable");
+  assert(hss_native_wait_label(false,true)=="native unavailable");
   // Mapped table but unreadable count is not provable absence.
   mem.fail_read=ai+0x2C;
   assert(hookshot_record_presence(env,kHookshotKey)==P::Unknown);
@@ -1446,7 +1582,7 @@ void test_native_initialization() {
   HsStoreFeature f; f.show_predictor=true; f.show_status=false;
   f.on_frame(false);
   static render::UiFrame ui; f.on_ui_frame(ui);
-  assert(ui.hss.aim=="HSS aim: aim hookshot");
+  assert(ui.hss.aim=="aim hookshot");
   assert(f.have()<0); // no fake HSS state was written
   std::puts("test_hsstore: cold record detection, native initialization policy, native binding gate and idle labels passed");
 }
@@ -1497,28 +1633,44 @@ void test_aim_weapon_ownership() {
     assert(ui.hss.aim_coords[0]==0 && ui.hss.aim_confidence.empty());
   };
   // Holding Hookshot without its use input: no prediction/diagnostic prompt.
-  check("HSS aim: aim hookshot");
+  static unsigned poses,results,checks;
+  poses=results=checks=0;
+  test::fake_log().printed=[](std::string_view line) noexcept {
+    if (line.starts_with("HSS history: POSE")) ++poses;
+    if (line.starts_with("HSS history: RESULT")) { ++results; assert(line.find("contact=unavailable")!=std::string_view::npos); }
+    if (line.starts_with("HSS history: CHECKS")) ++checks;
+  };
+  const auto* rejected=action(f,"rejected body logs","HSS diagnostic logging");
+  assert(rejected && !rejected->read() && !f.log_rejected_bodies);
+  rejected->write(true); assert(f.log_rejected_bodies);
+  rejected->write(false); assert(!f.log_rejected_bodies);
+  action(f,"aim history logs","HSS diagnostic logging")->write(true);
+  check("aim hookshot");
+  assert(poses==0 && results==0 && checks==0);
   input.remote_active=true;
   input.remote_buttons=platform::btn::ZR;
   // Native execution is unavailable on desktop, but both force settings
   // must get the same prerequisite label when actual aim is held.
-  check("HSS aim: native unavailable");
+  check("native unavailable");
+  assert(poses==1 && results==1 && checks==1);
   action(f,kHit)->write(true);
-  check("HSS aim: native unavailable");
+  check("native unavailable");
+  assert(poses==1 && results==1 && checks==1); // same game frame
   action(f,kHit)->write(false);
   input.remote_buttons=platform::btn::ZR|B;
-  check("HSS aim: aim hookshot");
+  check("aim hookshot");
   input.remote_buttons=0;
-  check("HSS aim: aim hookshot");
+  check("aim hookshot");
   input.remote_buttons=platform::btn::ZR;
-  check("HSS aim: native unavailable");
+  check("native unavailable");
   put<i32>(objects+0x28+0x1c,1);
-  check("HSS aim: longshot unsupported");
+  check("longshot unsupported");
+  test::fake_log().printed=nullptr;
   input.remote_buttons=0;
-  check("HSS aim: aim hookshot");
+  check("aim hookshot");
   put<i32>(objects+0x28+0x1c,0);
   input.remote_buttons=platform::btn::ZR;
-  check("HSS aim: native unavailable");
+  check("native unavailable");
   input={};
   std::puts("test_hsstore: held vs aiming, force-independent HUD, and preallocated Longshot record");
 }
@@ -1573,6 +1725,41 @@ void test_aim_predictor() {
   const auto quiet_sample = read_hookshot_aim(env, w.key);
   assert(quiet_sample && quiet_sample->rec == w.rec && quiet_sample->native_bullet == sample->native_bullet);
   assert(!quiet_sample->record_words && !quiet_sample->query && !quiet_sample->cached_target && !quiet_sample->bullet_enabled);
+  // Regression: after returning to the ground from a climb or fall the
+  // record may still have ready=0. A disabled Hookshot controller is idle.
+  mem.fail_read = 0;
+  put<u8>(w.rec+kRecReady,0);
+  const u8 old_flags=get<u8>(w.rec+0xD9);
+  put<u8>(w.rec+0xD9,0x6A); // same as the ladder/fall logs
+  mem.writes=0;
+  const auto stale_ready=read_hookshot_aim(env,w.key);
+  assert(stale_ready && stale_ready->bullet_enabled==0 && stale_ready->bullet_mode==2);
+  HookshotAimSample idle=*stale_ready;
+  // The mocked weapon has no native capsule shape; simulate validated
+  // copied dimensions/identities independently of the game-memory fixture.
+  idle.capsule=HssCapsuleGeometry{0.075f,0.2f};
+  idle.native_actor=w.hook;
+  idle.native_bullet=w.bullet;
+  idle.native_body=w.body;
+  idle.native_contact_set=w.bullet+0x100;
+  assert(hookshot_aim_ready(idle));
+  auto blocked=idle;
+  blocked.active=1; assert(!hookshot_aim_ready(blocked));
+  blocked=idle; blocked.state=2; assert(!hookshot_aim_ready(blocked));
+  blocked=idle; blocked.bullet_enabled=1; assert(!hookshot_aim_ready(blocked));
+  blocked=idle; blocked.bullet_enabled.reset(); assert(!hookshot_aim_ready(blocked));
+  blocked=idle; blocked.bullet_mode=4; assert(!hookshot_aim_ready(blocked));
+  blocked=idle; blocked.bullet_mode.reset(); assert(!hookshot_aim_ready(blocked));
+  blocked=idle; blocked.native_contact_set=0; assert(!hookshot_aim_ready(blocked));
+  blocked=idle; blocked.capsule.reset(); assert(!hookshot_aim_ready(blocked));
+  blocked=idle; blocked.key=kLongshotKey; assert(!hookshot_aim_ready(blocked));
+  blocked=idle; blocked.ready=1; assert(hookshot_aim_ready(blocked));
+  // Live storage and flight are still determined by the existing detector.
+  assert(read_hookshot_storage(env,w.rec,false,false).state==HookshotStorage::Empty);
+  assert(mem.writes==0);
+  put<u8>(w.rec+kRecReady,1);
+  put<u8>(w.rec+0xD9,old_flags);
+  mem.writes=0;
   mem.fail_read = w.query + 0x4C;
   sample = read_hookshot_aim(env, w.key, true);
   assert(sample && !sample->query);
@@ -1598,12 +1785,12 @@ void test_aim_predictor() {
   toggle->write(true);
   f.on_frame(false);
   f.on_ui_frame(ui);
-  assert(ui.hss.aim == "HSS aim: aim hookshot" && ui.has_panels() && !ui.hss.visible);
+  assert(ui.hss.aim == "aim hookshot" && ui.has_panels() && !ui.hss.visible);
   assert(ui.hss.aim_coords[0]==0 && ui.hss.aim_confidence.empty()); // no eligible estimate
   // Positive detail formatting and independent toggles, including ownership
   // when the published frame is copied to the renderer.
   render::HssFrame detail{};
-  detail.aim="HSS aim: success";
+  detail.aim="Contact: hookable";
   detail.set_aim_details(true,1.25f,-2.5f,3.75f,"Confidence: 7/7 checks");
   auto copy=detail;
   assert(std::string_view(copy.aim_coords.data())=="Aim X: 1.25   Y: -2.50   Z: 3.75");
@@ -1619,13 +1806,13 @@ void test_aim_predictor() {
   assert(mem.writes == 0 && f.have() == 0);
   tick(f, w, true, 0);
   f.on_ui_frame(ui);
-  assert(ui.hss.aim == "HSS aim: shot" && mem.writes == 0);
+  assert(ui.hss.aim == "shot" && mem.writes == 0);
   tick(f, w, true, 2);
   tick(f, w, false, 0, true);
   assert(mem.writes == 0 && f.have() == 0 && game_buttons() == 0);
   f.on_frame(true);
   f.on_ui_frame(ui);
-  assert(ui.hss.aim == "HSS aim: paused");
+  assert(ui.hss.aim == "paused");
   f.show_predictor = false;
   f.on_frame(false);
   f.on_ui_frame(ui);
@@ -1685,7 +1872,9 @@ int main() {
   test_transition_probe();
   test_bad_sample();
   test_diagnostic_logging();
+  test_accuracy_logging();
   for (usize i=0;i<2;++i) {
+    if (i==0) test_water_storage_contact();
     test_legitimate_load_hss(i,false);
     test_legitimate_load_hss(i,true);
   }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "game/env.hpp"
+#include "game/offsets.hpp"
 #include "game/hss_native_narrow.hpp"
 #include "game/hss_native_material.hpp"
 
@@ -7,7 +9,14 @@ namespace gz::game {
 
 // Borrowed pointers: only valid in the locked query frame. Resolve the
 // known one-load virtual getters without invoking arbitrary virtual code.
-struct HssNativeShapeRef { uptr wrapper=0, handle=0, shape=0; bool material_verified=false; };
+struct HssNativeShapeRef {
+  uptr wrapper=0, handle=0, shape=0;
+  bool material_verified=false;
+  // Type-8 wrapper with the raw shape observed on Water Temple targets.
+  // Eligibility is additionally checked against the native contact key.
+  bool mesh_candidate=false;
+  uptr game_base=0;
+};
 inline std::optional<HssNativeShapeRef> hss_read_native_shape(
     platform::IMemory& mem,uptr base,uptr wrapper) noexcept {
   if (!base || !wrapper) return std::nullopt;
@@ -16,8 +25,8 @@ inline std::optional<HssNativeShapeRef> hss_read_native_shape(
   };
   const uptr vt=read(wrapper);
   // Geometry getter families verified against the hash-matched NSO's
-  // concrete vtables. Only the original three material decoders are
-  // eligible for the separate material lookup.
+  // concrete vtables. The original three material decoders stay enabled. The type-8
+  // family has a separately guarded, key-dependent material path.
   struct Family { u32 vt,type,get,offset; bool material; };
   constexpr Family families[]={
     {0x4bcbbe0,0x4d3850,0x37fe9f0,0xe0,false},
@@ -56,7 +65,10 @@ inline std::optional<HssNativeShapeRef> hss_read_native_shape(
     if (!hvt || read(hvt+0x10)!=base+0x5836e0) return std::nullopt;
     const uptr raw=read(handle+8);
     if (!raw || !read(raw)) return std::nullopt;
-    return HssNativeShapeRef{wrapper,handle,raw,f.material};
+    const bool mesh=f.vt==0x4bcc1e0 && read(raw)==base+0x482eee8 &&
+        game::read_or<u32>(&mem,base+f.type,0u)==0x52800100u &&
+        game::read_or<u32>(&mem,base+f.type+4,0u)==0xd65f03c0u;
+    return HssNativeShapeRef{wrapper,handle,raw,f.material,mesh,base};
   }
   return std::nullopt;
 }
@@ -115,14 +127,212 @@ inline std::optional<HssOrderedRoute> hss_read_ordered_route(
 
 // Derive the stationary-vs-moving target dispatch from the same two
 // vector accessors as the native broadphase (0x3859B70, 0x3859B40).
-inline bool hss_native_stationary_target(platform::IMemory& mem,uptr wrapper) noexcept {
+enum class HssMotionRejection : u8 {
+  FlagsUnreadable, Stationary, UnsupportedWorld, LinearUnreadable,
+  AngularUnreadable, Moving
+};
+
+// Experimental aim-only approximation. The native dispatcher itself
+// compares with exact zero; keep its classification intact.
+inline constexpr f32 kHssResidualAngularLimit=1.0e-5f;
+struct HssTargetMotion {
+  u64 flags=0;
+  u32 vector_offset=0;
+  bool flags_read=false,linear_read=false,angular_read=false;
+  Vec3 linear{},angular{};
+  HssMotionRejection reason=HssMotionRejection::FlagsUnreadable;
+  bool stationary() const noexcept { return reason==HssMotionRejection::Stationary; }
+  bool residual_angular() const noexcept {
+    if (reason!=HssMotionRejection::Moving || !flags_read || !linear_read ||
+        !angular_read || (flags&0x20u) || linear.x!=0 || linear.y!=0 || linear.z!=0)
+      return false;
+    // Compare the vector magnitude, not each component. Double precision
+    // avoids intermediate underflow and rejects NaNs/infinities by comparison.
+    const f64 x=angular.x,y=angular.y,z=angular.z,limit=kHssResidualAngularLimit;
+    return x*x+y*y+z*z<=limit*limit;
+  }
+};
+
+inline HssTargetMotion hss_read_target_motion(platform::IMemory& mem,uptr wrapper) noexcept {
+  HssTargetMotion out{};
   const auto flags=mem.read<u64>(wrapper+0x70);
-  if (!flags.has_value() || (flags.value()&0x20u)) return false; // world 1 not supported
-  const usize off=(flags.value()&0xc0u)?0xe0u:0x218u;
-  const auto linear=mem.read<Vec3>(wrapper+off);
-  const auto angular=mem.read<Vec3>(wrapper+off+12);
+  if (!flags.has_value()) return out;
+  out.flags_read=true; out.flags=flags.value();
+  if (out.flags&0x20u) {out.reason=HssMotionRejection::UnsupportedWorld; return out;}
+  out.vector_offset=(out.flags&0xc0u)?0xe0u:0x218u;
+  const auto linear=mem.read<Vec3>(wrapper+out.vector_offset);
+  const auto angular=mem.read<Vec3>(wrapper+out.vector_offset+12);
+  if (linear.has_value()) {out.linear_read=true; out.linear=linear.value();}
+  if (angular.has_value()) {out.angular_read=true; out.angular=angular.value();}
   const auto zero=[](Vec3 a){return a.x==0 && a.y==0 && a.z==0;};
-  return linear.has_value() && angular.has_value() && zero(linear.value()) && zero(angular.value());
+  if (!out.linear_read) out.reason=HssMotionRejection::LinearUnreadable;
+  else if (!out.angular_read) out.reason=HssMotionRejection::AngularUnreadable;
+  else out.reason=zero(out.linear)&&zero(out.angular)?
+      HssMotionRejection::Stationary:HssMotionRejection::Moving;
+  return out;
+}
+
+inline bool hss_native_stationary_target(platform::IMemory& mem,uptr wrapper) noexcept {
+  return hss_read_target_motion(mem,wrapper).stationary();
+}
+
+// A diagnostic-only copy, collected under the existing world lock.
+// No native calls, pointers, or actor/shape mutations are retained.
+struct HssRejectedMotionTrace {
+  u64 id=0;
+  HssTargetMotion motion{};
+  bool identity_valid=false, position_read=false, aabb_read=false;
+  bool transform_read=false, transform_rigid=false;
+  u32 wrapper_vt=0,shape_candidate_vt=0,raw_shape_vt=0;
+  // 0 = identity not validated; 1 = absent; 2 = unreadable; 3 = named.
+  u8 actor_status=0;
+  std::array<char,48> actor_name{};
+  Vec3 position{};
+  // Exact single-precision words of the row-major native 3x4 pose.
+  // Zero-initialize the large event queues (Mat34 defaults to identity).
+  std::array<u32,12> transform_words{};
+  std::array<u32,6> aabb_words{};
+};
+
+inline HssRejectedMotionTrace hss_snapshot_rejected_motion(platform::IMemory& mem,
+    uptr base,u64 id,uptr body,uptr wrapper,const HssTargetMotion& motion) noexcept {
+  HssRejectedMotionTrace out{};
+  out.id=id; out.motion=motion;
+  const auto read_ptr=[&](uptr addr)->uptr {
+    const auto p=mem.read_ptr(addr); return p.has_value()?p.value():0;
+  };
+  const auto vt_offset=[&](uptr ptr)->u32 {
+    const auto vt=ptr?read_ptr(ptr):0;
+    return base && vt>=base && vt-base<=0xffffffffull?u32(vt-base):0;
+  };
+  const auto body_id=mem.read<u32>(body+0x58);
+  const auto identity=read_ptr(wrapper+0x78);
+  if (!identity) return out;
+  const auto full=mem.read<u64>(identity+8);
+  if (!body_id.has_value() || body_id.value()!=u32(id) ||
+      read_ptr(body+0xb8)!=wrapper || !full.has_value() || full.value()!=id)
+    return out;
+  out.identity_valid=true;
+  out.wrapper_vt=vt_offset(wrapper);
+  const auto matrix=mem.read<Mat34>(wrapper+0x80);
+  if (matrix.has_value()) {
+    const auto& m=matrix.value();
+    out.transform_read=true;
+    out.transform_rigid=hss_narrow_rigid(m);
+    for (usize row=0;row<3;++row)
+      for (usize col=0;col<4;++col)
+        out.transform_words[row*4+col]=std::bit_cast<u32>(m.m[row][col]);
+    const Vec3 p{m.m[0][3],m.m[1][3],m.m[2][3]};
+    if (p.bounded(1000000.0f)) {out.position_read=true;out.position=p;}
+  }
+  // Documented hknpBody bounds storage; keep exact words even if the
+  // encoding is not readable as a plausible world-space float AABB.
+  const auto aabb=mem.read<std::array<u32,6>>(body+0x60);
+  if (aabb.has_value()) {out.aabb_read=true;out.aabb_words=aabb.value();}
+  // Verified accessor main+0xA36E2C loads wrapper+0x28 under a mutex.
+  // Here merely sample the raw pointer under the world lock, DO NOT
+  // acquire the mutex or call the accessor on a rejected body.
+  // Treat this as a candidate, never as usable query geometry.
+  const auto shape=read_ptr(wrapper+0x28);
+  out.shape_candidate_vt=vt_offset(shape);
+  if (shape && out.shape_candidate_vt) {
+    if (const auto ref=hss_read_native_shape(mem,base,shape))
+      out.raw_shape_vt=vt_offset(ref->shape);
+  }
+  const auto holder=mem.read_ptr(wrapper+0x108);
+  out.actor_status=2;
+  if (!holder.has_value()) return out;
+  if (!holder.value()) {out.actor_status=1;return out;}
+  const auto actor=mem.read_ptr(holder.value()+8);
+  if (!actor.has_value()) return out;
+  if (!actor.value()) {out.actor_status=1;return out;}
+  const auto name=read_guest_cstr<48>(mem,read_ptr(actor.value()+off::kActorName));
+  if (!name || name->view().empty()) return out;
+  usize n=0;
+  for (const char c:name->view()) {
+    if (n+1>=out.actor_name.size()) break;
+    if (c<32 || c>126) return out;
+    out.actor_name[n++]=c;
+  }
+  out.actor_name[n]=0;
+  out.actor_status=3;
+  return out;
+}
+
+// The native hit builder (0x2FEE818..0x2FEE840) uses the ordinary
+// material predicate when the actor has no override component, or its
+// component kind is not 1. Kind 1 requires further actor-specific logic.
+// This is only evidence for a low-confidence stationary mesh estimate;
+// later native tag and hit-response logic is not reproduced here.
+enum class HssActorRoute : u8 {
+  Unknown, NoComponent, MaterialKind, OverrideKind, SpecialBody,
+  HolderUnverified, LifetimeUnverified, BodyMetadataUnreadable,
+  ComponentUnverified, KindUnreadable, IdentityChanged
+};
+struct HssActorMaterialRoute {
+  HssActorRoute route=HssActorRoute::Unknown;
+  u32 kind_plus_one=0;
+  bool material_only() const noexcept {
+    return route==HssActorRoute::NoComponent || route==HssActorRoute::MaterialKind;
+  }
+};
+inline HssActorMaterialRoute hss_read_actor_material_route(
+    platform::IMemory& mem,uptr base,uptr wrapper,uptr holder,uptr actor) noexcept {
+  if (!base || !wrapper || !holder || !actor) return {};
+  // Only the verified actor-holder cast returns the same object for the
+  // native RTTI token (0xB199B0..0xB199C8). Never invoke a virtual function.
+  const auto hvt=mem.read_ptr(holder);
+  if (!hvt.has_value() || (hvt.value()!=base+0x4b0cd10 && hvt.value()!=base+0x4b3b980) ||
+      game::read_or<uptr>(&mem,hvt.value(),0)!=base+0xb19990 ||
+      game::read_or<uptr>(&mem,hvt.value()+8,0)!=base+0x30108c0 ||
+      game::read_or<u32>(&mem,base+0xb199b8,0)!=0xeb09003fu ||
+      game::read_or<u32>(&mem,base+0x2fee818,0)!=0xf9413908u ||
+      game::read_or<u32>(&mem,base+0x2fee83c,0)!=0x7100041fu)
+    return {HssActorRoute::HolderUnverified,0};
+  const auto state=mem.read<u32>(actor+0x2c);
+  const auto refs=mem.read<i32>(actor+0x1b8);
+  if (!state.has_value() || state.value()<2 || state.value()>6 ||
+      !refs.has_value() || refs.value()<0) return {HssActorRoute::LifetimeUnverified,0};
+  // The post-material builder treats body kind 4 specially; leave that
+  // path to the actual game rather than treating its contact as a clank.
+  const auto metadata=mem.read_ptr(wrapper+0x150);
+  if (!metadata.has_value() || !metadata.value()) return {HssActorRoute::BodyMetadataUnreadable,0};
+  const auto body_kind=mem.read<u32>(metadata.value()+8);
+  if (!body_kind.has_value()) return {HssActorRoute::BodyMetadataUnreadable,0};
+  if ((body_kind.value()&0x3fu)==4) return {HssActorRoute::SpecialBody,0};
+  const auto components=mem.read_ptr(actor+off::kActorComponents);
+  if (!components.has_value()) return {HssActorRoute::ComponentUnverified,0};
+  HssActorMaterialRoute out{};
+  uptr component=0;
+  if (!components.value()) out.route=HssActorRoute::NoComponent;
+  else {
+    const auto ptr=mem.read_ptr(components.value()+0x130);
+    if (!ptr.has_value()) return {HssActorRoute::ComponentUnverified,0};
+    component=ptr.value();
+    if (!component) out.route=HssActorRoute::NoComponent;
+    else {
+      // The native kind getter uses +0x28 only if the virtual cast
+      // slot equals main+0x919B30 (0x50F7F8..0x50F818).
+      const auto vt=mem.read_ptr(component);
+      if (!vt.has_value() || vt.value()!=base+0x4ae2188 ||
+          game::read_or<uptr>(&mem,vt.value(),0)!=base+0x919b30 ||
+          game::read_or<uptr>(&mem,base+0x4c20df0,0)!=base+0x919b30 ||
+          game::read_or<u32>(&mem,base+0x50f818,0)!=0xb9402800u)
+        return {HssActorRoute::ComponentUnverified,0};
+      const auto kind=mem.read<u32>(component+0x28);
+      if (!kind.has_value() || kind.value()>6) return {HssActorRoute::KindUnreadable,0};
+      out.kind_plus_one=kind.value()+1;
+      out.route=kind.value()==1?HssActorRoute::OverrideKind:HssActorRoute::MaterialKind;
+    }
+  }
+  // Physics lock protects the query; actor lifetimes are not inferred
+  // from that lock. Recheck borrowed identities before using the evidence.
+  if (game::read_or<uptr>(&mem,wrapper+0x108,0)!=holder ||
+      game::read_or<uptr>(&mem,holder+8,0)!=actor ||
+      game::read_or<uptr>(&mem,actor+off::kActorComponents,~uptr{0})!=components.value() ||
+      (components.value() && game::read_or<uptr>(&mem,components.value()+0x130,~uptr{0})!=component))
+    return {HssActorRoute::IdentityChanged,0};
+  return out;
 }
 
 // This is a selector projection, NOT a full game pair or a live pair
@@ -141,6 +351,8 @@ struct HssOrderedContact {
   bool deferred_actor=false;
   f32 separation=0; // native signed gap (negative = penetration), NOT the sort fraction
   bool separation_known=false;
+  bool residual_mesh=false;
+  HssActorMaterialRoute actor_route{};
 };
 inline constexpr usize kHssOrderedContactLimit=128;
 
@@ -183,13 +395,93 @@ inline bool hss_sort_ordered_contacts(std::span<HssOrderedContact> pairs,u32 mod
 // lookup must return its own record or nullopt; missing words are not
 // clank, even if a native full pair would contain zeroed fallback bytes.
 using HssMaterialLookup=uptr(*)(uptr,const u32*) noexcept;
+// Type-8 wrapper / raw type-7 shape observed on the Water Temple target.
+// The game resolves keys through the nested shape's registered decoder
+// (main+0x484938..0x484A34), then selects a 16-byte material record.
+// These are borrowed, read-only views: the native lookup supplies the
+// material index; never derive an index from an assumed shape-key layout.
+enum class HssMeshMaterialGate : u8 {
+  NotAttempted, Shape, Key, Metadata, Table, InnerShape, Dispatcher, ReturnedRecord, Complete
+};
+struct HssMeshMaterialTrace {
+  HssMeshMaterialGate gate=HssMeshMaterialGate::NotAttempted;
+  u8 inner_type_plus_one=0;
+  u32 table_count=0;
+};
+struct HssMeshMaterialTable {
+  uptr records=0;
+  u32 count=0;
+  bool contains(uptr address) const noexcept {
+    if (address<records) return false;
+    const uptr delta=address-records;
+    return !(delta&0xfu) && delta/16u<count && delta/16u<=0x1fffu;
+  }
+};
+inline std::optional<HssMeshMaterialTable> hss_read_mesh_material_table(
+    platform::IMemory& mem,const HssNativeShapeRef& ref,u32 key,
+    HssMeshMaterialTrace& trace) noexcept {
+  trace.gate=HssMeshMaterialGate::Shape;
+  const auto kind=mem.read<u8>(ref.shape+0x18);
+  if (!ref.mesh_candidate || !ref.game_base || !ref.shape ||
+      !kind.has_value() || kind.value()!=7) return std::nullopt;
+  trace.gate=HssMeshMaterialGate::Key;
+  if (key==~0u) return std::nullopt; // native invalid key / fallback
+  trace.gate=HssMeshMaterialGate::Metadata;
+  const uptr meta=game::read_ptr(&mem,ref.shape+0x30);
+  if (!meta) return std::nullopt;
+  trace.gate=HssMeshMaterialGate::Table;
+  const auto count=mem.read<i32>(meta+0x18);
+  const uptr records=game::read_ptr(&mem,meta+0x20);
+  if (!count.has_value() || count.value()<=0 ||
+      !records || (records&3u) || !mem.is_mapped(records,16,platform::MemPerm::Read))
+    return std::nullopt;
+  trace.table_count=u32(count.value());
+  trace.gate=HssMeshMaterialGate::InnerShape;
+  const uptr inner=game::read_ptr(&mem,meta+0x28);
+  if (!inner || !game::read_ptr(&mem,inner)) return std::nullopt;
+  const auto inner_type=mem.read<u8>(inner+0x18);
+  if (!inner_type.has_value()) return std::nullopt;
+  if (inner_type.value()<255u) trace.inner_type_plus_one=u8(inner_type.value()+1);
+  if (inner_type.value()>0x12u) return std::nullopt;
+  trace.gate=HssMeshMaterialGate::Dispatcher;
+  // The GOT points at the live global dispatcher pointer. Refuse an
+  // unexpected global or unregistered/non-game decoder before the call.
+  const uptr base=ref.game_base;
+  const uptr global=game::read_ptr(&mem,base+0x4c21bd8);
+  if (global!=base+0x4d05260) return std::nullopt;
+  const uptr dispatch=game::read_ptr(&mem,global);
+  if (!dispatch || dispatch>~uptr{0}-0x24f8u) return std::nullopt;
+  const uptr fn=game::read_ptr(&mem,dispatch+usize(inner_type.value())*0x200u+0xf8u);
+  if (fn<base || fn-base>=0x3be6850u || (fn&3u) ||
+      !mem.is_mapped(fn,4,platform::MemPerm::Exec)) return std::nullopt;
+  return HssMeshMaterialTable{records,u32(count.value())};
+}
+inline std::optional<std::array<u32,4>> hss_read_material_record(platform::IMemory& mem,
+    HssMaterialLookup lookup,const HssNativeShapeRef& ref,u32 key,
+    HssMeshMaterialTrace* mesh_trace=nullptr) noexcept {
+  if (!lookup || !ref.wrapper || !ref.shape) return std::nullopt;
+  // Keep the three original material families unchanged.
+  HssMeshMaterialTrace local{};
+  auto& trace=mesh_trace?*mesh_trace:local;
+  std::optional<HssMeshMaterialTable> table{};
+  if (!ref.material_verified) {
+    if (!ref.mesh_candidate) return std::nullopt;
+    table=hss_read_mesh_material_table(mem,ref,key,trace);
+    if (!table) return std::nullopt;
+    trace.gate=HssMeshMaterialGate::ReturnedRecord;
+  }
+  const uptr native=lookup(ref.wrapper,&key);
+  // Reject the wrapper's default material or any other fallback address.
+  if (!native || (table && !table->contains(native))) return std::nullopt;
+  const auto words=mem.read<std::array<u32,4>>(native);
+  if (!words.has_value()) return std::nullopt;
+  if (table) trace.gate=HssMeshMaterialGate::Complete;
+  return words.value();
+}
 inline std::optional<u32> hss_read_contact_material(platform::IMemory& mem,
     HssMaterialLookup lookup,const HssNativeShapeRef& ref,u32 key) noexcept {
-  if (!lookup || !ref.material_verified || !ref.wrapper || !ref.shape) return std::nullopt;
-  const uptr native=lookup(ref.wrapper,&key);
-  if (!native) return std::nullopt;
-  const auto word=mem.read<u32>(native+0xc);
-  return word.has_value()?std::optional<u32>{word.value()}:std::nullopt;
+  const auto words=hss_read_material_record(mem,lookup,ref,key);
+  return words?std::optional<u32>{(*words)[3]}:std::nullopt;
 }
 inline std::optional<HssOrderedContact> hss_project_ordered_contact(
     const HssHitBytes& raw,u64 body_id,bool first,bool deferred,
@@ -226,12 +518,15 @@ enum class HssPipelineGate : u8 {
 };
 enum class HssTargetDetail : u8 {
   None, Motion, World, Accessor, Shape, Metadata, Identity,
-  Actor, Inputs, Narrow, Complete
+  Actor, Inputs, Narrow, Complete, WaterVolume
 };
 struct HssTargetTrace {
   u64 id=0;
   HssTargetDetail detail=HssTargetDetail::None;
   u32 shape_vt=0, flags=0, first=0, second=0, first_key=0;
+  bool angular_tolerance_used=false;
+  HssWaterVolume water_check=HssWaterVolume::NotCandidate;
+  Vec3 tolerated_angular{};
 };
 struct HssOrderedPipelineResult {
   HssPipelineStatus status=HssPipelineStatus::Incompatible;
@@ -243,7 +538,20 @@ struct HssOrderedPipelineResult {
   usize array_capacity=0,stack_headroom=0;
   u64 rejected_body=0;
   usize rejected_count=0, trace_count=0;
+  u32 water_volumes=0;
   std::array<HssTargetTrace,8> traces{};
+  // Bound diagnostic snapshots separately from ordinary per-target traces,
+  // so the rejected body is recorded even when it is beyond the first 8.
+  u32 motion_rejected=0,motion_copied=0;
+  std::array<HssRejectedMotionTrace,2> motion_traces{};
+  u32 angular_tolerated=0;
+  u64 first_tolerated_body=0;
+  Vec3 first_tolerated_angular{};
+  // Refuse direct contacts on the approximated motion route unless the
+  // separately corroborated, low-confidence mesh exception applies.
+  bool approximate_contact=false;
+  // These are copied evidence, not independently verified native outcomes.
+  bool stationary_clank_candidate=false,agreed_stationary_clank=false;
 
   std::optional<HssOrderedContact> selected{};
   // All eligible pairs, not merely the ordered winner. Keep their material
@@ -263,12 +571,48 @@ struct HssOrderedPipelineResult {
   }
   HssAimContact material_outcome() const noexcept {
     if (status!=HssPipelineStatus::Complete) return HssAimContact::Unknown;
+    if (approximate_contact && stationary_clank_candidate && selected && agreed_stationary_clank)
+      return HssAimContact::NearClank;
+    if (approximate_contact) return HssAimContact::Unknown;
     if (!selected) return HssAimContact::Miss;
     const auto material=(selected->entry_flags&1u)?selected->target_material:selected->source_material;
     if (!material || selected->deferred_actor) return HssAimContact::Unknown;
     return hss_native_material_hookable(*material)?HssAimContact::Hookable:HssAimContact::Clank;
   }
 };
+
+// Every eligible ordered pair must support the same low-confidence
+// clank estimate. Mixed materials, other bodies, unresolved materials
+// and any actor override retain the normal unknown result.
+inline bool hss_stationary_clank_pair(const HssOrderedContact& p,
+                                      const HssOrderedContact& winner) noexcept {
+  return p.residual_mesh && p.actor_route.material_only() && (p.entry_flags&1u) &&
+      p.body_id==winner.body_id && p.target_material && winner.target_material &&
+      *p.target_material==*winner.target_material &&
+      !hss_native_material_hookable(*p.target_material);
+}
+
+// The independent all-hit overlap must corroborate the selected native
+// body AND key. Do not substitute another key's material, an empty
+// result, truncated records or a mixed body/material result.
+inline bool hss_confirm_stationary_clank(const HssOrderedPipelineResult& r,
+    std::span<const HssHitBytes> raw,std::span<const HssMaterialHit> materials,
+    bool truncated,bool exact_point) noexcept {
+  if (exact_point || truncated || raw.size()!=materials.size() ||
+      r.status!=HssPipelineStatus::Complete || !r.approximate_contact ||
+      !r.stationary_clank_candidate || !r.selected) return false;
+  const auto& p=*r.selected;
+  if (!hss_stationary_clank_pair(p,p)) return false;
+  bool match=false;
+  for (usize i=0;i<materials.size();++i) {
+    const auto& m=materials[i];
+    if (m.kind==HssHitKind::Self) continue;
+    if (m.kind!=HssHitKind::Other || !m.flags || m.body!=u32(p.body_id) ||
+        *m.flags!=*p.target_material || hss_native_material_hookable(*m.flags)) return false;
+    match|=load_le<u32>(raw[i].data()+0x68)==p.target_key;
+  }
+  return match;
+}
 
 // An estimate may use the native ordered winner only for a complete
 // pipeline result. Misses additionally require the nearby-surface guard.
@@ -317,6 +661,7 @@ struct HssPipelineTarget {
   HssNarrowTarget native{};
   HssNativeShapeRef material_shape{};
   bool deferred_actor=false;
+  HssActorMaterialRoute actor_route{};
 };
 
 // Compose the entire private data flow. Target and material callbacks
@@ -364,6 +709,15 @@ HssOrderedPipelineResult hss_run_ordered_pipeline(
       return true; // safe preflight refusal, not a native query failure
     };
     const auto t=read_target(id,body,wrapper,trace);
+    if (trace.angular_tolerance_used && !out.angular_tolerated++) {
+      out.first_tolerated_body=id;
+      out.first_tolerated_angular=trace.tolerated_angular;
+    }
+    if (!t && trace.detail==HssTargetDetail::WaterVolume &&
+        trace.water_check==HssWaterVolume::Verified) {
+      ++out.water_volumes;
+      return true;
+    }
     if (!t) return reject();
     if (t->native.body_id!=id || t->native.body!=body ||
         t->native.wrapper!=wrapper || t->native.world!=bodies.world ||
@@ -380,6 +734,8 @@ HssOrderedPipelineResult hss_run_ordered_pipeline(
       out.status=HssPipelineStatus::NarrowFailed; out.gate=HssPipelineGate::Narrow; return false;
     }
     trace.first=u32(n.first.count); trace.second=u32(n.second.count);
+    if (trace.angular_tolerance_used && (trace.first || trace.second))
+      out.approximate_contact=true;
     if (trace.first) trace.first_key=load_le<u32>(n.first.hits()[0].data()+0x68);
     else if (trace.second) trace.first_key=load_le<u32>(n.second.hits()[0].data()+0x68);
     trace.detail=HssTargetDetail::Complete;
@@ -391,8 +747,10 @@ HssOrderedPipelineResult hss_run_ordered_pipeline(
         }
         const auto s=material(source,load_le<u32>(raw.data()+0x40));
         const auto d=material(t->material_shape,load_le<u32>(raw.data()+0x68));
-        const auto p=hss_project_ordered_contact(raw,id,list==&n.first,t->deferred_actor,s,d);
+        auto p=hss_project_ordered_contact(raw,id,list==&n.first,t->deferred_actor,s,d);
         if (!p) {out.rejected_body=id; out.status=HssPipelineStatus::InvalidPair; out.gate=HssPipelineGate::Projection; return false;}
+        p->residual_mesh=trace.angular_tolerance_used && t->material_shape.mesh_candidate;
+        p->actor_route=t->actor_route;
         pairs[out.pairs++]=*p;
       }
     }
@@ -408,7 +766,11 @@ HssOrderedPipelineResult hss_run_ordered_pipeline(
     out.status=HssPipelineStatus::InvalidPair; out.gate=HssPipelineGate::Projection; return out;
   }
   for (const auto& p:sorted) if (hss_ordered_contact_eligible(p)) {
-    if (!out.selected) out.selected=p;
+    if (!out.selected) {
+      out.selected=p;
+      out.stationary_clank_candidate=true;
+    }
+    out.stationary_clank_candidate &= hss_stationary_clank_pair(p,*out.selected);
     out.observe(p);
   }
   out.status=HssPipelineStatus::Complete; out.rejected_body=0;
@@ -417,16 +779,24 @@ HssOrderedPipelineResult hss_run_ordered_pipeline(
 
 // Native route adapter, used by the native HSS predictor. Source geometry is
 // verified by the caller against the live capsule and request. Do not
-// run for unknown/moving targets or enemy-specific actor logic.
+// run for unknown or significantly moving targets, or reproduce actor-specific logic.
 using HssTargetShapeAccessor=uptr(*)(uptr) noexcept;
 inline std::optional<HssPipelineTarget> hss_read_ordered_target(
     platform::IMemory& mem,uptr base,const HssOrderedBodyApi& bodies,
     const HssNativeShapeRef& source,u64 id,uptr body,uptr wrapper,
-    HssTargetShapeAccessor get_shape,HssTargetTrace& trace) noexcept {
+    HssTargetShapeAccessor get_shape,HssTargetTrace& trace,
+    HssTargetMotion* motion_rejection=nullptr,bool allow_residual_angular=false) noexcept {
   trace.detail=HssTargetDetail::Motion;
-  const auto flags=mem.read<u64>(wrapper+0x70);
-  if (flags.has_value()) trace.flags=u32(flags.value());
-  if (!hss_native_stationary_target(mem,wrapper)) return std::nullopt;
+  const auto motion=hss_read_target_motion(mem,wrapper);
+  if (motion.flags_read) trace.flags=u32(motion.flags);
+  if (!motion.stationary()) {
+    if (!allow_residual_angular || !motion.residual_angular()) {
+      if (motion_rejection) *motion_rejection=motion;
+      return std::nullopt;
+    }
+    trace.angular_tolerance_used=true;
+    trace.tolerated_angular=motion.angular;
+  }
   trace.detail=HssTargetDetail::World;
   // Confirm the same world index resolved by 0x39CA680.
   const auto world_holder=mem.read_ptr(base+0x4c18258);
@@ -451,6 +821,23 @@ inline std::optional<HssPipelineTarget> hss_read_ordered_target(
     if (vt.has_value() && vt.value()>=base && vt.value()-base<=0xffffffffull)
       trace.shape_vt=u32(vt.value()-base);
   }
+  // The game's broadphase includes water volumes even deep underwater.
+  // Never run a solid-shape narrow query on a verified water volume.
+  // Identity is checked independently of the possibly unsupported raw shape.
+  if (trace.shape_vt==kHssWaterShapeVt) {
+    trace.water_check=hss_read_water_volume(mem,base,wrapper,shape_wrapper);
+    if (trace.water_check==HssWaterVolume::Verified) {
+      const auto identity=mem.read_ptr(wrapper+0x78);
+      if (motion.stationary() && identity.has_value() && identity.value() &&
+          mem.read<u64>(identity.value()+8).value_or(0)==id &&
+          mem.read<u32>(body+0x58).value_or(~0u)==u32(id) &&
+          mem.read_ptr(body+0xb8).value_or(0)==wrapper) {
+        trace.detail=HssTargetDetail::WaterVolume;
+        return std::nullopt;
+      }
+      trace.water_check=HssWaterVolume::Unverified;
+    }
+  }
   const auto ref=hss_read_native_shape(mem,base,shape_wrapper);
   if (!ref) return std::nullopt;
   trace.detail=HssTargetDetail::Metadata;
@@ -462,12 +849,26 @@ inline std::optional<HssPipelineTarget> hss_read_ordered_target(
   const auto holder=mem.read_ptr(wrapper+0x108);
   if (!holder.has_value()) return std::nullopt;
   bool actor=false;
+  HssActorMaterialRoute actor_route{};
   if (holder.value()) {
     const auto ptr=mem.read_ptr(holder.value()+8);
     if (!ptr.has_value()) return std::nullopt;
     actor=ptr.value()!=0;
+    if (actor && trace.angular_tolerance_used && ref->mesh_candidate)
+      actor_route=hss_read_actor_material_route(mem,base,wrapper,holder.value(),ptr.value());
   }
-  return HssPipelineTarget{*target,*ref,actor};
+  return HssPipelineTarget{*target,*ref,actor,actor_route};
+}
+
+// Flag any independent overlap with a tolerated body (or truncated
+// overlap). Normally a veto; only the separately corroborated mesh
+// clank exception can relax it. No unordered miss fallback.
+inline bool hss_residual_overlap_conflict(const HssOverlapResult& overlap,u64 id) noexcept {
+  if (overlap.status!=HssOverlapResult::Status::Complete || overlap.truncated ||
+      overlap.count<0 || usize(overlap.count)>overlap.all.size()) return true;
+  for (i32 i=0;i<overlap.count;++i)
+    if (load_le<u32>(overlap.all[usize(i)].data()+0x58)==u32(id)) return true;
+  return false;
 }
 
 // Complete native binding entry, shared by the predictor and exact-point diagnostics.
@@ -478,7 +879,8 @@ inline std::optional<HssPipelineTarget> hss_read_ordered_target(
 inline HssOrderedPipelineResult hss_run_bound_ordered_pipeline(
     platform::IMemory& mem,uptr base,uptr world,const HssFilterBinding& binding,
     const std::array<u8,0x38>& live,const HssOverlapRequest& req,
-    HssOrderedWorkspace& scratch) noexcept {
+    HssOrderedWorkspace& scratch,bool diagnose_motion=false,
+    const HssOverlapResult* preflight=nullptr) noexcept {
   HssOrderedPipelineResult out{};
   const auto reject=[&](HssPipelineGate gate) {
     out.status=HssPipelineStatus::BindingFailed; out.gate=gate; return out;
@@ -510,14 +912,33 @@ inline HssOrderedPipelineResult hss_run_bound_ordered_pipeline(
     return reject(HssPipelineGate::TargetAccessor);
   const auto get=reinterpret_cast<HssMaterialLookup>(base+0x484540);
   const auto get_shape=reinterpret_cast<HssTargetShapeAccessor>(base+0xa36e10);
+  std::array<HssRejectedMotionTrace,2> rejected_motion{};
+  u32 motion_rejected=0,motion_copied=0;
+  bool residual_overlap_conflict=false;
   out=hss_run_ordered_pipeline(mem,*bodies,*narrow,binding,live,req,*source,
       *minimum,route->sort_mode,route->capacity,scratch,
       [&](u64 id,uptr body,uptr wrapper,HssTargetTrace& trace) noexcept {
-        return hss_read_ordered_target(mem,base,*bodies,*source,id,body,wrapper,get_shape,trace);
+        HssTargetMotion motion{};
+        const auto target=hss_read_ordered_target(mem,base,*bodies,*source,id,body,wrapper,get_shape,trace,
+                                                 diagnose_motion?&motion:nullptr,!req.verify_stored_point);
+        if (trace.angular_tolerance_used && preflight &&
+            hss_residual_overlap_conflict(*preflight,id)) residual_overlap_conflict=true;
+        if (diagnose_motion && !target && trace.detail==HssTargetDetail::Motion) {
+          ++motion_rejected;
+          bool duplicate=false;
+          for (u32 i=0;i<motion_copied;++i) duplicate|=rejected_motion[i].id==id;
+          if (!duplicate && motion_copied<rejected_motion.size())
+            rejected_motion[motion_copied++]=hss_snapshot_rejected_motion(mem,base,id,body,wrapper,motion);
+        }
+        return target;
       },
       [&](const HssNativeShapeRef& ref,u32 key) noexcept {
         return hss_read_contact_material(mem,get,ref,key);
       });
+  out.motion_rejected=motion_rejected;
+  out.motion_copied=motion_copied;
+  out.motion_traces=rejected_motion;
+  out.approximate_contact|=residual_overlap_conflict;
   // Revalidate source shape and live set identity before publishing any
   // result. This is a check, not a replacement for the native world lock.
   if (out.status!=HssPipelineStatus::Complete) return out;

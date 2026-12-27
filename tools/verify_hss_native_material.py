@@ -33,6 +33,16 @@ if blob[0x40:0x54].hex().upper() != "33FA6C2C23848282A77E8B88A0A93F4887C55920":
     parser.error("this executable is not the verified 1.0.0 build")
 # Exact instruction fingerprints, deliberately not arbitrary code execution.
 checks = {
+    "type-11 wrapper getter": (0x3807a50, "60018052c0035fd6"),
+    "default material getter": (0x216e50, "000440f9c0035fd6"),
+    "type-8 wrapper getter": (0x38020c0, "00018052c0035fd6"),
+    "type-7 metadata links": (0x484938, "3f210071ac080054291900513f0d007142e7ff54141840f9540e00b4801640f9000e00b4"),
+    "type-7 key dispatcher": (0x4849e8, "08ed45f909604039080140f90825098b087d40f900013fd6"),
+    "type-7 material table selection": (0x484a1c, "891a40b9a83240923f01086b8d070054891240f92011088b"),
+    "actor component material route": (0x2fee818, "083941f9481700b4089940f9a8031ff8e81600b4a04300d1e88354971f180071601600541f04007121160054"),
+    "actor holder RTTI direct return": (0xb199b0, "297541f9280900363f0009eb81000054fd7b41a9ff830091ff0f5fd6"),
+    "actor component kind getter": (0x50f7f8, "080040f98a3802b0080140f94af946f91f010aebc103005428c1bf3848040036002840b9"),
+    "special actor body kind": (0x2feeb88, "08a940f9080940b9081500121f110071400d0054"),
     "material predicate": (0x2fe09d0, "08344039290280521f01096ae0079f1ac0035fd6"),
     "iterator pair skip": (0x6ce354, "8cb940792c0910372c2140398c050153"),
     "iterator combined skip": (0x6ce380, "adb9407929011f12ad011e12ad01092a"),
@@ -122,4 +132,22 @@ for family in families:
     if struct.unpack_from("<II", text, getter) != (0xf9400000 | ((offset//8)<<10), 0xd65f03c0):
         parser.error(f"shape getter at {getter:#x} is not the expected single load")
     print(f"Verified shape family {vt:#x}: handle +{offset:#x}, material enabled={family[4]}")
-print("Verified 16 native geometry families; material decoder stays limited to the original three.")
+# Type-8 getter is distinct from the three hard-coded function IDs above;
+# the native lookup calls it, then uses the general shape-key walker.
+if struct.unpack_from("<4Q", data, 0x482eee8-data_mem) != (0x172d1e0,0x199dfb4,0x199e05c,0x1638c00):
+    parser.error("observed target raw shape vtable mismatch")
+if struct.unpack_from("<Q", data, 0x4c21bd8-data_mem)[0] != 0x4d05260:
+    parser.error("type-7 material dispatcher GOT mismatch")
+print("Verified 16 native geometry families and the type-7 native material table path.")
+
+# The actor-holder cast returns the same pointer for the specified RTTI
+# token. The component kind fast path is restricted to a known cast slot.
+for holder_vt in (0x4b0cd10, 0x4b3b980):
+    if struct.unpack_from("<2Q", data, holder_vt-data_mem) != (0xb19990, 0x30108c0):
+        parser.error("actor holder vtable mismatch")
+if struct.unpack_from("<Q", data, 0x4c182e8-data_mem)[0] != 0x4d62038:
+    parser.error("actor holder RTTI token mismatch")
+for addr in (0x4ae2188, 0x4c20df0):
+    if struct.unpack_from("<Q", data, addr-data_mem)[0] != 0x919b30:
+        parser.error("actor collision component cast mismatch")
+print("Verified actor holder cast, component kind read, and native material fallback route.")
