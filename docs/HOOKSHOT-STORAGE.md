@@ -53,6 +53,7 @@ On 1.0.0 the contact line reads the stored Bullet's current contact set:
 | **hookable** | The classified material has a hookshotable flag; a pull is expected on the tested ordinary surfaces. |
 | **clank** | Contact with a material lacking the hookshotable flags; normally a dink. |
 | **no** | The native contact set is empty. |
+| **pending** | The game has yet to refresh the contact set after a paused edit. |
 | **unknown** | The contacts or material cannot be verified. |
 
 Tick **show stored coordinates** to see the actual stored X, Y and Z (metres). The status
@@ -68,6 +69,43 @@ can still give a direct pull.
 When Link changes areas, HSS need not be consumed. The point and capsule are retained while the
 native record is unavailable. On return to live storage the contact line is calculated again
 using contacts in the current area. The old contact is never carried over as if it were current.
+
+## Editing a stored point
+
+Open **link > scene interaction > HSS editor** on 1.0.0. The editor updates the
+live Hookshot or Longshot controller. Wait for an active shot to finish before
+moving its storage.
+
+| Row | Controls |
+|---|---|
+| **point** | D-left/right cycles through **create**, **rename** and **delete**. L on **create** copies held HSS into a new **Hook N** entry. With no held storage, the point starts at (0, 0, 0). L on **rename** opens the keyboard for the selected entry. On **delete**, press L twice to delete the selected entry. Leaving the row cancels confirmation. |
+| **saved point name** | D-left/right browses saved points. L sets HSS at the selected coordinates. |
+| **x**, **y**, **z** | D-left/right moves the point by one step. The editor updates the selected saved point and applies the new coordinates to live storage when the hookshot controller is available. |
+| **push** | D-up/down selects **Forward**, **Backward**, **Left** or **Right**. L moves the point by one step in that direction relative to Link's facing. Y stays fixed. |
+| **step** | D-left/right changes the exponent of the step in metres. It starts at 0 (1 m) and ranges from -10 to 3. Very small steps can round to the same float at the current coordinate. |
+| **set HSS at Link's coordinates** | L sets the selected point and live HSS at Link's feet. If the list is empty, it creates the first point. |
+
+Use these shortcuts with the Sloperina menu closed, including while R holds the
+item wheel open. Rebind them under **settings > rebind commands > link**. Settings
+migrate earlier defaults to these shortcuts and preserve custom binds.
+
+| D-pad | Hold R + X | Hold R + X + A |
+|---|---|---|
+| Up | Push forward. | Create and select a new saved point at the current editor coordinates. |
+| Left | Push left. | Decrease the step exponent. |
+| Right | Push right. | Increase the step exponent. |
+| Down | Push backward. | Set the selected point and live HSS at Link's feet, creating a point if the list is empty. |
+
+The Up shortcut copies the selected point's coordinates, or the held point if
+none is selected. With neither, it starts at (0, 0, 0). The new entry leaves the
+live capsule in place.
+
+Up to 32 names and points are saved to `sd:/sloperinaGZ/hss-points.bin`. Browsing
+and deleting an entry only change the list. Coordinates are applied in the current
+area. When you move a stored point with the item wheel open on 1.0.0, the editor
+runs the game's collision update for that Bullet and reads its updated contact
+set. If the controller cannot be refreshed there, **Contact: pending** waits
+for the next gameplay physics update.
 
 ## Predicting HSS before the shot
 
@@ -196,8 +234,12 @@ distinguish the following:
 | Colour | Capsule drawn |
 |---|---|
 | Cyan | Live Bullet body, at its current position and rotation, from the game's shape. |
-| Green | Held storage capsule, or the last confirmed stored geometry carried through a map change. |
-| Amber | Stationary capsule placed at the estimated release point, when the predictor has the geometry. |
+| Green | Confirmed held storage capsule. |
+| Amber | The estimated release capsule when the predictor has the geometry, or the last confirmed capsule carried through a map change. |
+
+The capsule stays visible while the L/R item wheel is open, even with
+**hide world overlays over item wheel** enabled. It redraws when the editor moves
+the stored point.
 
 The checked capsule has radius 0.075 m and its two end centres are 0.20 m apart (total length
 0.35 m). The stationary shape extends along world Z from its stored point, regardless of the

@@ -75,6 +75,8 @@ With the menu closed (the defaults; **settings > rebind commands** changes them)
 | **X / B** held | Levitate up / down; release to hover |
 | **R3** held | Levitate: hold height even if X/B is held |
 | **R3** | Ragdoll (as a bomb hit) when not levitating |
+| **R + X + D-pad** | HSS editor (1.0.0). Push one step in the chosen direction relative to Link's facing. |
+| **R + X + A + D-pad** | HSS editor (1.0.0). Left/right change the step. Up copies the current point and down sets the selected point at Link's feet. |
 | **L** | Frame advance (if enabled, [2.9.3](#293-frame-advance)) |
 | **L + L3** (either order) | Frame advance: run again |
 | **R + right stick up** | Free camera on / off ([2.8](#28-debug)) |
@@ -102,10 +104,11 @@ Five submenus (**equips** the last), then **lank / lonk mode** and **reset jump 
 | Item | What it does |
 |---|---|
 | **no void outs** | The game never voids Link out, whatever the cause (out-of-bounds ground, a bottomless pit, the fall-down areas in dungeons). He keeps falling instead: levitate, load a position or warp to get back. A void-out already under way when it's ticked still finishes. Off when the game restarts. |
-| **show HSS status** | Shows whether either hookshot holds storage, including storage from loading a save two frames after releasing the item button. **Have HSS: yes** is green, **no** is red, and **?** (cannot tell) or **carried** (last known storage) is amber. On 1.0.0 it also shows the current contact: **hookable**, **clank**, **no** or **unknown**. No contact does not mean no storage. **show stored coordinates** shows the stored X, Y and Z in metres. Storage can survive a map change; the contact is checked again in the new map. Off at first. |
+| **show HSS status** | Shows whether either hookshot holds storage, including storage from loading a save two frames after releasing the item button. **Have HSS: yes** is green, **no** is red, and **?** (cannot tell) or **carried** (last known storage) is amber. On 1.0.0 it also shows **hookable**, **clank**, **no** or **unknown** for the current contact. After a paused edit it can show **pending** while waiting for physics to refresh the contact set. **Have HSS: yes** can appear with **Contact: no**. **show stored coordinates** shows the stored X, Y and Z in metres. Storage can survive a map change; the contact is checked again in the new map. Off at first. |
+| **HSS editor** | (1.0.0) Save, browse and rename HSS points, adjust X/Y/Z, or set the selected point and live HSS at Link's feet. Rename is under **point**. Choose a **push** direction with D-up/down and press L to move one step relative to Link's facing. The shortcuts also work while R holds the game's item wheel open. The list is saved on the SD card. See [Hookshot storage tools](HOOKSHOT-STORAGE.md#editing-a-stored-point). |
 | **HSS predictor** | (1.0.0, standard Hookshot) While Link stands and aims, shows **Contact: hookable**, **Contact: clank**, **Contact: no** or **Contact: unknown** for storage obtained if he releases the shot now. Moving or rotating objects near the estimated point can give **Contact: unknown**. Fire the hookshot once to initialize it. **waiting for hookshot** means the predictor is still checking that the weapon is idle. The original force hookshot storage can be on or off. Longshot, airborne aiming and Force Load HSS are not supported. **show predicted coordinates** shows the estimated stored point; **show confidence** shows how well nearby collision checks agree. With **mixed nearby checks**, hold still and watch **Contact**. A steady answer was more reliable in practice than one that kept changing. Letting go of the aim or using storage stops the prediction; opening the L/R item menu keeps the last prediction visible. Off at first. |
 | **HSS diagnostic logging** | Submenu with independent accuracy trials, aim history, aim and pose, held contact, storage transition and native collision logging. Mark the last completed accuracy shot with the observed result to compare the HUD and predictor against gameplay. All diagnostic switches start off at restart; the tools still work without logging. |
-| **show hookshot hitbox** | (1.0.0) Draws the hook's collision capsule, not just its actor marker. **Cyan**: the live body; **green**: stored HSS (including retained geometry after a map change); **amber**: where the stationary capsule is predicted to be if the held shot gives HSS. The capsule is about 0.35 m long and 0.15 m across. An overlap alone does not guarantee a pull. Off at first. |
+| **show hookshot hitbox** | (1.0.0) Draws the hook's collision capsule, not just its actor marker. Cyan shows the live body. Green shows confirmed stored HSS. Amber shows either the predicted capsule or retained geometry across a map change. The capsule is about 0.35 m long and 0.15 m across. It stays visible and redraws when you move the point with the L/R item wheel open. An overlap alone does not guarantee a pull. Off at first. |
 | **show hookshot hook** | Draws the hookshot in the world, through walls. **Gold** box: the hook while it's out, with a gold line (the chain) from Link's hand. **Grey** cross: where a hook was put away. **Red**: a line from where the shot started to the spot it aimed at, with a cross there, while a shot runs or while storage holds it: that's where a stored shot pulls Link to. |
 | **reload map** | Reloads the map you're in, at the age set in **status**. Changing age loads the other age's version of the map and swaps sword and shield with the ones from the other age (adult-only tunics and boots come off a child). |
 
@@ -799,8 +802,9 @@ They stay over the item wheel unless **hide over item wheel** is on.
 positions, the hookshot's hook) fade out while the game's item wheel is up, as they do for the pause screen and map,
 and fade in again when it closes. They fade over a third of a second rather than going and coming back at once, so
 opening and closing the wheel quickly doesn't make them flash. Off, they stay over the wheel as they were the moment
-it opened (the game turns its camera for the wheel, so they no longer line up with the picture behind it). Enemy
-health bars still go and come back at once.
+it opened (the game turns its camera for the wheel, so they no longer line up with the picture behind it). The
+hookshot capsule stays visible with either setting and updates after an HSS edit. Enemy health bars still go and
+come back at once.
 
 **watches while exploring** and **input display while exploring** (both off at first): the watches and the input
 display are hidden while the explorer, **browse currently loaded actors**, placing an actor or the free camera has the controller,

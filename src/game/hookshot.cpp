@@ -11,6 +11,7 @@
 #include "game/actors.hpp"
 #include "game/camera.hpp"
 #include "game/env.hpp"
+#include "game/gamedata.hpp"
 #include "game/hss_native_material.hpp"
 #include "game/hss_release_pose.hpp"
 #include "game/link.hpp"
@@ -404,12 +405,16 @@ bool hitcheck_is_empty(const GameEnv& env, uptr q) noexcept {
   return true;
 }
 
+uptr bullet_physics_root(const GameEnv& env, uptr hook) noexcept {
+  return env.follow(hook, {off::kActorComponents, bullet_off::kPhysCompSlot,
+                          bullet_off::kRootOffset}).value_or(0);
+}
+
 uptr find_bullet(const GameEnv& env, uptr hook, uptr& out_body, bool write = true) noexcept {
   out_body = 0;
   if (!env.valid() || !env.build->hs_vt_bullet)
     return 0;
-  const uptr root =
-      env.follow(hook, {off::kActorComponents, bullet_off::kPhysCompSlot, bullet_off::kRootOffset}).value_or(0);
+  const uptr root = bullet_physics_root(env, hook);
   const uptr table = root ? env.read_ptr(root + bullet_off::kTablePtr) : 0;
   const uptr row = table ? find_row(env, env.read_ptr(table + bullet_off::kTableRows),
                                     env.read_or<u32>(table + bullet_off::kTableCount), bullet_off::kMaxRows,
@@ -1744,6 +1749,95 @@ Result<u32, HookshotError> set_hookshot_storage_at(const GameEnv& env, Vec3 pos,
 
   platform::log_printf("hs storage: set %08x at %.2f, %.2f, %.2f", h->key, pos.x, pos.y, pos.z);
   return h->key;
+}
+
+std::optional<HookshotStorage> refresh_paused_hookshot_contacts(const GameEnv& env, u32 key,
+                                                               Vec3 pos) noexcept {
+  // The synchronous 1.0.0 Bullet manager loop acquires its light semaphore
+  // at +0x80, calls this update for each registered Bullet, then releases it.
+  constexpr u32 kBulletUpdate = 0x386C380;
+  constexpr u32 kAcquireSemaphore = 0x3BE4C30;
+  constexpr u32 kReleaseSemaphore = 0x3BE4C40;
+  constexpr u32 kContactReceiver = 0x130;
+  constexpr u32 kRootContactReceiver = 0x678;
+  constexpr u32 kContactReceiverVtable = 0x4BCB998;
+  static const char* last_rejection = nullptr;
+  const auto reject = [&](const char* reason) noexcept -> std::optional<HookshotStorage> {
+    if (last_rejection != reason)
+      platform::log_printf("HSS item wheel contact: %s", reason);
+    last_rejection = reason;
+    return std::nullopt;
+  };
+
+  if (!env || env.build->revision != 65536 ||
+      env.read_opt<u64>(env.main_base + kBulletUpdate) != 0xD10503FFD503237Full ||
+      env.read_opt<u32>(env.main_base + 0x386C514u) != 0x940584CFu ||
+      env.read_opt<u64>(env.main_base + 0x3857568u) != 0x940E35B191020000ull ||
+      env.read_opt<u64>(env.main_base + kAcquireSemaphore) != 0xF9423611D00083B0ull ||
+      env.read_opt<u64>(env.main_base + kReleaseSemaphore) != 0xF9423A11D00083B0ull ||
+      env.read_opt<u64>(env.main_base + 0x386CEC0u) != 0xD65F03C0F9409800ull)
+    return reject("native update unavailable");
+
+  const auto gd = active_gamedata();
+  if (!gd || !gd->game_paused() || gd->game_menu_screen() ||
+      gd->get_bool(field::kIsLoadingBanc.hash).value_or(false) ||
+      gd->get_bool(murmur3("System_IsSaveLoading")).value_or(false) || !current_scene(env))
+    return reject("item wheel state unavailable");
+
+  const auto manager = env.follow_main(env.build->phive_mgr_ptr, {0, 0, 0xC0u, 0x138u});
+  const auto world = phive_world_ptr(0);
+  const auto world_vt = env.read_ptr(world);
+  if (!manager || !mapped(env, *manager, 0xA8, true) ||
+      !world_vt || env.read_ptr(world_vt + 0x410u) != env.main_base + 0x1890C6Cu)
+    return reject("physics world unavailable");
+
+  const uptr semaphore = *manager + 0x80;
+  call_game<void(uptr)>(env.main_base, kAcquireSemaphore, semaphore);
+  struct ReleaseSemaphore {
+    uptr base;
+    uptr semaphore;
+    ~ReleaseSemaphore() { call_game<void(uptr, i32)>(base, kReleaseSemaphore, semaphore, 1); }
+  } release{env.main_base, semaphore};
+
+  const auto h = resolve_hookshot(env, key);
+  if (!h || h->shot_active || !h->bullet)
+    return reject("idle Bullet unavailable");
+  const uptr bullet = h->bullet;
+  const auto flags = env.read_opt<u32>(bullet + bullet_off::kEnabledFlags);
+  constexpr u32 kSkipCollision = 1u << 3;
+  if (!flags || (*flags & (kSkipCollision | 1u)) != 1u ||
+      env.read_opt<uptr>(bullet + 0x118u) != bullet ||
+      env.read_opt<uptr>(bullet + 0x120u) != *manager + 0x10u)
+    return reject("Bullet unavailable in the physics manager");
+
+  // Hookshot and Longshot use a receiver embedded in their own physics root.
+  // The native update can copy selected contacts to that receiver.
+  const auto receiver = env.read_opt<uptr>(bullet + kContactReceiver);
+  const uptr root = bullet_physics_root(env, h->hook);
+  if (!receiver || (*receiver && (!root || *receiver != root + kRootContactReceiver ||
+                                 !mapped(env, *receiver, 0x98, true) ||
+                                 !env.has_vtable(*receiver, kContactReceiverVtable))) ||
+      env.read_opt<uptr>(bullet + 0x100u) != uptr{0})
+    return reject("Bullet contact receiver unavailable");
+
+  const auto body = read_hookshot_body(env, key);
+  if (!body || !body->stored || dist_sq(body->a, pos) != 0.0f)
+    return reject("stored capsule did not match the edited point");
+  const auto pose = env.read_opt<HookshotBulletPose>(bullet + bullet_off::kCurrMotion);
+  const uptr set = env.read_ptr(bullet + bullet_off::kContactsPtr);
+  const auto slots = env.read_opt<u32>(set + 0x10u);
+  if (!pose || !is_zero(pose->ang_vel) ||
+      env.read_opt<u32>(set + contact_off::kMode) != 1u ||
+      !slots || *slots > contact_off::kMaxEntries ||
+      (*slots && !mapped(env, env.read_ptr(set + 0x18u), *slots * sizeof(uptr), true)))
+    return reject("Bullet contact set unavailable");
+
+  call_game<void(uptr)>(env.main_base, kBulletUpdate, bullet);
+  const auto updated = read_hookshot_storage(env, h->rec, true);
+  if (!updated.pos || updated.bullet_identity != bullet || dist_sq(*updated.pos, pos) != 0.0f)
+    return reject("refreshed Bullet did not match the edited point");
+  last_rejection = nullptr;
+  return updated;
 }
 
 }  // namespace gz::game

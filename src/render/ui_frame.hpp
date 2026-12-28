@@ -204,6 +204,7 @@ struct HssFrame {
   bool stored = false;
   bool uncertain = false;
   bool carried = false; // previously confirmed, not presently verifiable
+  bool contact_pending = false;
   std::optional<bool> contact{};
   std::optional<bool> hookable{};
   std::array<char, 56> coords{};
@@ -232,6 +233,8 @@ struct HssFrame {
   std::string_view contact_label() const noexcept {
     if (!stored)
       return {};
+    if (contact_pending)
+      return "Contact: pending";
     if (!contact)
       return "Contact: ?";
     if (*contact && hookable)

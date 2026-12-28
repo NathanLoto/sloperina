@@ -4,6 +4,7 @@
 #include <array>
 #include <limits>
 #include <span>
+#include <utility>
 
 #include "app/binds.hpp"
 #include "app/feature.hpp"
@@ -21,7 +22,8 @@ namespace {
 // Raised when an update changes what an existing file should mean; load_settings updates older files:
 //   1: frame advance is off by default: off once in files from before (they all saved it on)
 //   2: the free camera has a bind by default (R + rs-up): given it once in files from before that left it unbound
-constexpr i32 kSettingsVersion = 2;
+//   6: the HSS editor shortcuts use R + X for pushes and add A for step and point actions
+constexpr i32 kSettingsVersion = 6;
 constexpr usize kTextMax = 4096;  // the file's size limit, both ways
 constexpr u32 kSaveGapFrames = 2 * 60;
 constexpr u32 kLogGapFrames = 15;
@@ -407,6 +409,36 @@ Result<void, platform::FsError> load_settings(platform::IFileSystem& fs) noexcep
     cs.frame_advance = false;
   if (got && file_version < 2 && bind_length(binds().bind(Command::Freecam)) == 0)
     binds().set_bind(Command::Freecam, kCommandMeta[std::to_underlying(Command::Freecam)].default_bind);
+  auto migrate_default = [](Command cmd, u32 old_bind) noexcept {
+    if (binds().bind(cmd) == old_bind)
+      binds().set_bind(cmd, kCommandMeta[std::to_underlying(cmd)].default_bind);
+  };
+  if (got && file_version == 5) {
+    constexpr std::array previous_hss_binds = {
+        std::pair{Command::HssPushForward, pack_bind(btn_idx::R, btn_idx::ZL, btn_idx::DUp)},
+        std::pair{Command::HssPushBackward, pack_bind(btn_idx::R, btn_idx::ZL, btn_idx::DDown)},
+        std::pair{Command::HssPushLeft, pack_bind(btn_idx::R, btn_idx::ZL, btn_idx::DLeft)},
+        std::pair{Command::HssPushRight, pack_bind(btn_idx::R, btn_idx::ZL, btn_idx::DRight)},
+        std::pair{Command::HssDecreaseStep, pack_bind(btn_idx::R, btn_idx::ZR, btn_idx::DLeft)},
+        std::pair{Command::HssIncreaseStep, pack_bind(btn_idx::R, btn_idx::ZR, btn_idx::DRight)},
+        std::pair{Command::HssCreatePointHere, pack_bind(btn_idx::R, btn_idx::ZR, btn_idx::DUp)},
+        std::pair{Command::HssSetPointAtLink, pack_bind(btn_idx::R, btn_idx::ZR, btn_idx::DDown)},
+    };
+    for (const auto& [cmd, old_bind] : previous_hss_binds)
+      migrate_default(cmd, old_bind);
+  } else if (got && file_version < 5) {
+    const bool used_r3 = file_version == 3;
+    if (used_r3)
+      migrate_default(Command::Ragdoll, kBindNone);
+    migrate_default(Command::HssPushForward, used_r3 ? pack_bind(btn_idx::R3, btn_idx::DUp)
+        : pack_bind(btn_idx::R, btn_idx::A, btn_idx::X, btn_idx::DUp));
+    migrate_default(Command::HssDecreaseStep, used_r3 ? pack_bind(btn_idx::R3, btn_idx::DLeft)
+        : pack_bind(btn_idx::R, btn_idx::X, btn_idx::A, btn_idx::DLeft));
+    migrate_default(Command::HssIncreaseStep, used_r3 ? pack_bind(btn_idx::R3, btn_idx::DRight)
+        : pack_bind(btn_idx::R, btn_idx::X, btn_idx::A, btn_idx::DRight));
+    migrate_default(Command::HssCreatePointHere, used_r3 ? pack_bind(btn_idx::R3, btn_idx::DDown)
+        : pack_bind(btn_idx::R, btn_idx::X, btn_idx::A, btn_idx::DDown));
+  }
   // frame advance on R, from before the binds: its binds, R and R + L3 (saved in the new form below)
   const bool fa_on_r = !advance_bind_read && extras.frame_advance_button == 1;
   if (fa_on_r) {

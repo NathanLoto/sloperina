@@ -16,8 +16,8 @@ namespace gz::render {
 // Every overlay colour (the `rgba` fields and arguments) is packed 0xAARRGGBB (rgba_to_gpu()).
 
 // Who draws a line or face. The shared lists keep this order: the lines of the placer, the save
-// position, drowned animals' respawn points, the markers, the cucco trail, the rest (the hookshot),
-// void out, guard vision, interaction ranges, hitboxes, then the air walls and void areas; the
+// position, drowned animals' respawn points, the markers, the cucco trail, the rest, the hookshot
+// capsule, void out, guard vision, interaction ranges, hitboxes, then the air walls and void areas; the
 // faces of void out, guard vision, interaction ranges, hitboxes, the trail, then the void areas.
 // When a list is full the later ones are cut.
 enum class OverlaySource : u8 {
@@ -27,6 +27,7 @@ enum class OverlaySource : u8 {
   Markers,
   Trail,
   Other,
+  HookshotCapsule,
   VoidMap,
   Guards,
   Interact,
@@ -45,6 +46,10 @@ struct OverlayLine {
   bool xray = false;
   bool hit = false;  // drawn at the list's hit_fade
   u8 rank = 0;       // its place in the list (OverlaySource)
+
+  constexpr bool hookshot_capsule() const noexcept {
+    return rank == static_cast<u8>(OverlaySource::HookshotCapsule);
+  }
 };
 
 // A triangle a, b, c; with `parallelogram`, the parallelogram a, b, b + c - a, c.
@@ -102,12 +107,27 @@ struct Overlay3DList {
   FixedVec<OverlayTri, kMaxOverlayTris> tris{};
   FixedVec<OverlayBar, kMaxOverlayBars> bars{};
   FixedVec<OverlayLabel, kMaxOverlayLabels> labels{};
-  // Every alpha is multiplied by fade, and that of the `hit` lines and faces by hit_fade too.
+  // World overlays fade as a group, with a separate opacity for hitboxes.
   f32 fade = 0.0f;
   f32 hit_fade = 0.0f;
+  bool keep_hookshot_capsule = false;
+
+  constexpr f32 line_fade(const OverlayLine& line) const noexcept {
+    const f32 base = keep_hookshot_capsule && line.hookshot_capsule() ? 1.0f : fade;
+    return base * (line.hit ? hit_fade : 1.0f);
+  }
+
+  // Once the rest has faded, hold only the capsule and its camera.
+  void retain_hookshot_capsule() noexcept {
+    lines.erase_if([](const OverlayLine& line) noexcept { return !line.hookshot_capsule(); });
+    tris.clear();
+    bars.clear();
+    labels.clear();
+  }
 
   void clear() noexcept {
     has_camera = false;
+    keep_hookshot_capsule = false;
     link_box.reset();
     lines.clear();
     tris.clear();
@@ -126,6 +146,7 @@ struct Overlay3DList {
     labels.assign_active(o.labels);
     fade = o.fade;
     hit_fade = o.hit_fade;
+    keep_hookshot_capsule = o.keep_hookshot_capsule;
   }
 };
 

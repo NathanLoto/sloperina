@@ -300,6 +300,147 @@ void expect_hud(HsStoreFeature& f, bool stored, std::string_view coords = {}, bo
   assert(ui.hss.contact_rgb() == color);
 }
 
+void test_editor_hotkey_chords() {
+  using app::Command;
+  namespace btn = platform::btn;
+  struct Chord { Command command; u32 modifiers, dpad; Command shorter; };
+  constexpr u32 push = btn::R | btn::X;
+  constexpr u32 edit = push | btn::A;
+  constexpr std::array cases = {
+      Chord{Command::HssPushForward, push, btn::DUp, Command::SavePos},
+      Chord{Command::HssPushBackward, push, btn::DDown, Command::LoadPos},
+      Chord{Command::HssPushLeft, push, btn::DLeft, Command::MenuReturn},
+      Chord{Command::HssPushRight, push, btn::DRight, Command::Watches},
+      Chord{Command::HssDecreaseStep, edit, btn::DLeft, Command::Timer},
+      Chord{Command::HssIncreaseStep, edit, btn::DRight, Command::ResetJs},
+      Chord{Command::HssCreatePointHere, edit, btn::DUp, Command::SavePos},
+      Chord{Command::HssSetPointAtLink, edit, btn::DDown, Command::LoadPos},
+  };
+  for (const auto& [cmd, modifiers, dpad, shorter] : cases) {
+    app::BindManager binds;
+    const u32 chord = modifiers | dpad;
+    assert(binds.mask(cmd) == chord && binds.mask(Command::Ragdoll) == btn::R3);
+    binds.update(btn::R);
+    binds.update(modifiers);
+    assert(!binds.triggered(cmd));
+    binds.update(chord);
+    assert(binds.triggered(cmd) && !binds.triggered(shorter));
+    for (const auto other : app::kHssEditorCommands)
+      assert(other == cmd || !binds.triggered(other));
+    binds.update(chord);
+    assert(!binds.triggered(cmd));
+    binds.update(modifiers);
+    binds.update(chord);
+    assert(binds.triggered(cmd));
+  }
+}
+
+void test_editor_hotkeys_keep_item_wheel() {
+  setup();
+  HsStoreFeature f;
+  auto& binds = app::binds();
+  namespace btn = platform::btn;
+  auto expect_buttons = [&](u32 held, u32 expected) {
+    binds.update(held);
+    arb.hide_from_game = 0;
+    f.on_input(arb);
+    assert(game_buttons(held) == expected);
+  };
+
+  for (u32 modifiers : {btn::R | btn::X, btn::R | btn::X | btn::A}) {
+    const u32 shortcut = modifiers | btn::DRight;
+    expect_buttons(btn::R, btn::R);
+    expect_buttons(modifiers, modifiers);
+    expect_buttons(shortcut, btn::R);
+    expect_buttons(shortcut, btn::R);
+    expect_buttons(modifiers, modifiers);
+    expect_buttons(shortcut, btn::R);
+    if (modifiers & btn::A) {
+      expect_buttons(shortcut & ~btn::A, btn::R);
+      assert(!binds.triggered(app::Command::HssPushRight));
+    }
+    expect_buttons(btn::R, btn::R);
+    expect_buttons(0, 0);
+  }
+}
+
+void test_editor_menu_rows() {
+  setup();
+  HsStoreFeature f;
+  auto& ms = app::menu_system();
+  ms.reset();
+  app::MenuBuilder root(ms, ms.root_page());
+  f.on_menu(root);
+  const auto page = root.submenu("link").submenu("scene interaction").submenu("HSS editor").page_id();
+  const auto& items = ms.page(page)->items;
+  const auto format = [](const auto& fn) {
+    FixedString<128> line;
+    auto out = line.sink();
+    fn(out);
+    return line;
+  };
+
+  const auto& point = std::get<app::DynamicValueData>(items[0].data);
+  assert(format(point.format).view() == "< create >");
+  point.on_change(1);
+  assert(format(point.format).view() == "< rename >");
+  point.on_change(1);
+  assert(format(point.format).view() == "< delete >");
+  point.on_change(1);
+  assert(format(point.format).view() == "< create >");
+  point.on_change(-1);
+  assert(format(point.format).view() == "< delete >");
+
+  constexpr std::array<std::string_view, 4> push_rows{
+      "push:  Forward", "       Backward", "       Left", "       Right"};
+  usize first_push = 0;
+  while (first_push < items.size() && items[first_push].label != "forward")
+    ++first_push;
+  assert(items.size() - first_push > push_rows.size());
+  for (usize i = 0; i < push_rows.size(); ++i) {
+    const auto& row = items[first_push + i];
+    const auto& button = std::get<app::ButtonsData>(row.data);
+    assert(row.grid && button.n_parts == 1 && button.press);
+    assert(format(button.text).view() == push_rows[i]);
+  }
+  const auto& step_row = items[first_push + push_rows.size()];
+  assert(step_row.label == "step");
+  assert(format(std::get<app::DynamicValueData>(step_row.data).format).view() == "< 1*10^0 >");
+  ms.reset();
+}
+
+void test_editor_points() {
+  using namespace features;
+  static_assert(hss_editor_step(-10) == 1e-10 && hss_editor_step(1) == 10);
+  static_assert(hss_editor_step(3) == 1000 && hss_editor_step(4) == 1000);
+
+  using Direction = HssPushDirection;
+  const auto forward = hss_editor_push({1, 2, 3}, 0.3, 0.4, 10, Direction::Forward);
+  const auto backward = hss_editor_push({1, 2, 3}, 0.3, 0.4, 10, Direction::Backward);
+  const auto left = hss_editor_push({1, 2, 3}, 0.3, 0.4, 10, Direction::Left);
+  const auto right = hss_editor_push({1, 2, 3}, 0.3, 0.4, 10, Direction::Right);
+  assert(forward && forward->x == 7 && forward->y == 2 && forward->z == 11);
+  assert(backward && backward->x == -5 && backward->y == 2 && backward->z == -5);
+  assert(left && left->x == 9 && left->y == 2 && left->z == -3);
+  assert(right && right->x == -7 && right->y == 2 && right->z == 9);
+  assert(!hss_editor_push({}, 0, 0, 10, Direction::Right));
+  assert(!hss_editor_push({game::kMaxWorldCoord, 0, 0}, 1, 0, 10, Direction::Forward));
+
+  HssPoints points{}, restored{};
+  HssPoint point{.pos = {1e-10f, -0.0f, 123.456789f}};
+  point.name.assign("Hook, upper ladder");
+  assert(points.push_back(point));
+  HssPointsFile file{};
+  const usize len = encode_hss_points(points, file);
+  assert(decode_hss_points(std::span{file}.first(len), restored));
+  assert(restored.size() == 1 && restored[0].name.view() == point.name.view());
+  assert(std::memcmp(&restored[0].pos, &point.pos, sizeof(Vec3)) == 0);
+  assert(!decode_hss_points(std::span{file}.first(len - 1), restored));
+  store_le(file.data() + kHssPointsHeader, std::numeric_limits<f32>::infinity());
+  assert(!decode_hss_points(std::span{file}.first(len), restored));
+  assert(restored.size() == 1 && restored[0].pos.x == point.pos.x);
+}
+
 void test_store(usize index) {
   setup();
   HsStoreFeature f;
@@ -1036,6 +1177,58 @@ void test_cancel_window() {
   assert(game_buttons() == 0 && moves == 2);
 }
 
+void test_contacts_after_paused_edit() {
+  setup();
+  HsStoreFeature f;
+  f.show_status = true;
+  f.show_status_coordinates = true;
+  const auto w = weapon(1);
+  const uptr mgr = mem.base + 0x1600, object = mem.base + 0x1800, table = mem.base + 0x1900;
+  build.gd_mgr_ptr.value = 0x110;
+  put(mem.base + 0x110, mem.base + 0x118);
+  put(mem.base + 0x118, mgr);
+  put(mgr + kGdBoolType, GdTypeEntry{mem.base + build.vt_bool_type, 1, 0, object, table, 0, 1});
+  put(table, murmur3("Sequence_IsPause"));
+  put<u8>(object + 0x16, 1);
+
+  const uptr set = get<uptr>(w.bullet + 0xF0);
+  const uptr entries = w.rec + 0x2700, pair = w.rec + 0x2800;
+  arm_live(w, kAfter);
+  put<u32>(set + 0xA0, 1);
+  put<u32>(set + 8, 1);
+  put(set + 0x28, entries);
+  put(entries, pair);
+  put<u32>(pair + 0x44, 0x100u);
+  f.on_frame(false);
+  expect_hud(f, true, "X: 1.00   Y: 5.00   Z: -9.00", true, true, false, true);
+
+  static render::UiFrame ui;
+  const auto expect_pending = [&] {
+    f.on_ui_frame(ui);
+    assert(ui.hss.stored && ui.hss.contact_pending && !ui.hss.contact && !ui.hss.hookable);
+    assert(ui.hss.contact_label() == "Contact: pending" && ui.hss.contact_rgb() == render::HssFrame::kAmber);
+    assert(std::string_view(ui.hss.coords.data()) == "X: 12.00   Y: 44.00   Z: 6.00");
+  };
+  assert(f.set_storage_at(kAim, w.key));
+  expect_pending();
+  f.on_frame(false);  // a previous contact is still present
+  expect_pending();
+  put<u32>(set + 8, 0);
+  f.on_frame(false);  // an empty list while paused is also unverified
+  expect_pending();
+
+  put<u8>(object + 0x16, 0);
+  f.on_frame(false);  // pause clears before the new contact is observed
+  expect_pending();
+  put<u32>(set + 8, 1);
+  put<u32>(pair + 0x44, 0);
+  f.on_frame(false);
+  expect_hud(f, true, "X: 12.00   Y: 44.00   Z: 6.00", true, true, false, false);
+  put<u32>(set + 8, 0);
+  f.on_frame(false);
+  expect_hud(f, true, "X: 12.00   Y: 44.00   Z: 6.00", true, false);
+}
+
 void test_pause_and_release() {
   setup();
   HsStoreFeature f;
@@ -1432,6 +1625,7 @@ void test_aiming_and_body() {
   put(mem.base+0x120,display_holder); put(display_holder,display);
   put(display+0x29c,Vec3{100,100,100});
   arm_live(w,retained_pos);
+  put(w.bullet + 0x4C, HookshotBulletPose{.pos = retained_pos, .rot = {1,0,0,0,1,0,0,0,1}});
   mem.writes=0;
   f.on_frame(false);
   assert(f.have()==1 && mem.writes==0);
@@ -1443,8 +1637,41 @@ void test_aiming_and_body() {
   f.on_overlay(overlay);
   assert(list.lines.size()>0);
   const auto live_line=list.lines[0];
-  assert(live_line.rgba==0xFF50E080u);
+  assert(live_line.rgba==0xFF50E080u && live_line.hookshot_capsule());
 
+  // The held capsule retains its normal opacity through the item-wheel fade.
+  static render::Overlay3DList paused;
+  paused.copy_active_from(list);
+  auto marker = live_line;
+  marker.rank = static_cast<u8>(render::OverlaySource::Other);
+  assert(paused.lines.push_back(marker));
+  paused.fade = 0.25f;
+  paused.keep_hookshot_capsule = true;
+  assert(paused.line_fade(live_line) == 1.0f && paused.line_fade(marker) == 0.25f);
+
+  const Vec3 delta{0.30f, 0.0f, 0.0f};
+  assert(f.set_storage_at(retained_pos + delta, w.key));
+  mem.writes = 0;
+  f.refresh_paused_capsule(paused);
+  assert(mem.writes == 0 && paused.lines.size() == list.lines.size() + 1);
+  assert(!paused.lines[0].hookshot_capsule() && dist_sq(paused.lines[0].a, marker.a) == 0);
+  const auto moved_line = paused.lines[1];
+  assert(moved_line.hookshot_capsule() && paused.line_fade(moved_line) == 1.0f);
+  assert(dist_sq(moved_line.a, live_line.a + delta) < 1e-10f);
+  assert(dist_sq(moved_line.b, live_line.b + delta) < 1e-10f);
+
+  paused.fade = 0;
+  paused.retain_hookshot_capsule();
+  assert(paused.has_camera && paused.lines.size() == list.lines.size());
+  assert(paused.line_fade(paused.lines[0]) == 1.0f);
+  assert(f.set_storage_at(retained_pos, w.key));
+  f.refresh_paused_capsule(paused);
+  assert(paused.lines.size() == list.lines.size() && paused.line_fade(paused.lines[0]) == 1.0f);
+  assert(dist_sq(paused.lines[0].a, live_line.a) == 0);
+  paused.keep_hookshot_capsule = false;
+  assert(paused.line_fade(paused.lines[0]) == 0.0f);
+
+  f.on_frame(false);
   // Scene changes and transient controller disable do not erase the copy.
   put(scene_slot,mem.base+0x1500);
   disable(w.bullet);
@@ -1887,10 +2114,15 @@ int main() {
   test_live_contacts(0);
   test_live_contacts(1);
   test_cancel_window();
+  test_contacts_after_paused_edit();
   test_pause_and_release();
   for (Cancel why : {Cancel::Disabled, Cancel::Switched, Cancel::Restore, Cancel::Scene,
                      Cancel::Missing, Cancel::BadFeet, Cancel::NoBullet, Cancel::LateToggle})
     test_cancel(why);
+  test_editor_points();
+  test_editor_hotkey_chords();
+  test_editor_hotkeys_keep_item_wheel();
+  test_editor_menu_rows();
   test_existing_modes();
   test_aiming_and_body();
   test_native_capsule_decode();

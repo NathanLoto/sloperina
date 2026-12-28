@@ -322,4 +322,9 @@ Result<void, HookshotError> apply_hookshot(const GameEnv& env, const HookshotHan
 Result<u32, HookshotError> set_hookshot_storage_at(const GameEnv& env, Vec3 pos,
                                                 std::optional<u32> load_weapon = std::nullopt) noexcept;
 
+// Refresh just the moved, idle Bullet under the native Bullet manager semaphore.
+// Call on the game thread while the item wheel has stopped the physics update.
+std::optional<HookshotStorage> refresh_paused_hookshot_contacts(const GameEnv& env, u32 key,
+                                                               Vec3 pos) noexcept;
+
 }  // namespace gz::game

@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <span>
 
+#include "app/lang.hpp"
 #include "app/settings.hpp"
 #include "app/ui/builder.hpp"
+#include "app/ui/osk.hpp"
 #include "core/string.hpp"
 #include "game/actors.hpp"
 #include "game/env.hpp"
@@ -19,6 +21,7 @@
 #include "game/offsets.hpp"
 #include "game/phive.hpp"
 #include "game/pouch.hpp"
+#include "platform/fs.hpp"
 #include "platform/input.hpp"
 #include "platform/log.hpp"
 #include "platform/memory.hpp"
@@ -245,18 +248,379 @@ void HsStoreFeature::sync_storage_state(u32 weapon_key, bool stored, bool preser
     w.rec = weapon_record(weapon_key);
     if (stored && w.rec) {
       w.storage = game::read_hookshot_storage(game::active_env(), w.rec, true);
-      // Native physics rebuilds the contact list after a write. Don't report
-      // the old shot's contacts on the frame of a restore or forced setup.
+      // A moved point needs a physics update before its contacts are valid.
       w.storage.contact.reset();
+      w.storage.hookable.reset();
+      if (const auto gd = game::active_gamedata();
+          w.have() == 1 && gd && (gd->game_paused() || gd->game_pausing()))
+        w.contact_refresh = ContactRefresh::Paused;
     }
     break;
   }
 }
 
-Result<void, game::HookshotError> HsStoreFeature::set_storage_at(Vec3 pos) noexcept {
-  GZ_TRY(key, game::set_hookshot_storage_at(game::active_env(), pos));
+Result<void, game::HookshotError> HsStoreFeature::set_storage_at(Vec3 pos, std::optional<u32> weapon_key) noexcept {
+  const auto& env = game::active_env();
+  GZ_TRY(key, game::set_hookshot_storage_at(env, pos, weapon_key));
   sync_storage_state(key, true);
+  auto& w = track_[key == game::kLongshotKey ? 0 : 1];
+  if (w.contact_refresh == ContactRefresh::Paused) {
+    if (const auto refreshed = game::refresh_paused_hookshot_contacts(env, key, pos)) {
+      w.storage = *refreshed;
+      w.contact_refresh = ContactRefresh::Live;
+    }
+  }
+  capsule_overlay_dirty_ = true;
   return {};
+}
+
+namespace {
+
+// Keep the saved list in .bss, outside the polymorphic feature object.
+constinit HssPoints g_hss_editor_points{};
+constexpr auto kHssPointsPath = platform::sd_path<"hss-points.bin">();
+constexpr u32 kHssSaveDelay = 30;
+
+constexpr std::array<std::string_view, 3> kPointActions = {"create", "rename", "delete"};
+constexpr std::array<std::string_view, 4> kPushLabels = {"forward", "backward", "left", "right"};
+
+f32& hss_axis(Vec3& pos, usize axis) noexcept {
+  return axis == 0 ? pos.x : axis == 1 ? pos.y : pos.z;
+}
+
+}  // namespace
+
+std::optional<HsStoreFeature::EditorStorage> HsStoreFeature::editor_held_storage() const noexcept {
+  const auto& env = game::active_env();
+  for (usize i = 0; i < game::kHookshotWeapons.size(); ++i) {
+    const u32 key = game::kHookshotWeapons[i].key;
+    const auto live = game::read_hookshot_storage(env, weapon_record(key), false, false, storage_continuity(i));
+    if (live.state == game::HookshotStorage::Held && live.pos)
+      return EditorStorage{key, *live.pos};
+  }
+  return std::nullopt;
+}
+
+HssPoint* HsStoreFeature::editor_selected() noexcept {
+  return editor_selection_ < g_hss_editor_points.size() ? &g_hss_editor_points[editor_selection_] : nullptr;
+}
+
+std::optional<Vec3> HsStoreFeature::editor_coordinates() const noexcept {
+  if (editor_selection_ < g_hss_editor_points.size())
+    return g_hss_editor_points[editor_selection_].pos;
+  if (const auto held = editor_held_storage())
+    return held->pos;
+  return std::nullopt;
+}
+
+bool HsStoreFeature::editor_load_points() noexcept {
+  if (editor_loaded_)
+    return true;
+  auto& fs = platform::sd_fs();
+  if (!fs.is_mounted())
+    return false;
+  HssPointsFile file{};
+  const auto size = fs.read_file(kHssPointsPath, file);
+  if (!size && size.error() == platform::FsError::NotFound) {
+    editor_loaded_ = true;
+    return true;
+  }
+  if (!size || *size > file.size() || !decode_hss_points(std::span{file}.first(*size), g_hss_editor_points))
+    return false;
+  editor_loaded_ = true;
+  return true;
+}
+
+void HsStoreFeature::editor_mark_changed() noexcept {
+  editor_dirty_ = true;
+  editor_save_ticks_ = 0;
+}
+
+void HsStoreFeature::editor_frame(bool menu_open) noexcept {
+  if (!editor_dirty_)
+    return;
+  const bool editing_here = menu_open && app::menu_system().current_page() == editor_page_;
+  if (++editor_save_ticks_ < kHssSaveDelay && (editing_here || editor_save_failed_))
+    return;
+  editor_save_ticks_ = 0;
+  auto& fs = platform::sd_fs();
+  if (!fs.is_mounted())
+    return;
+  HssPointsFile file{};
+  const usize size = encode_hss_points(g_hss_editor_points, file);
+  (void)fs.create_dir(platform::kSdDir);
+  if (fs.write_file(kHssPointsPath, std::span{file}.first(size))) {
+    editor_dirty_ = editor_save_failed_ = false;
+  } else {
+    if (!editor_save_failed_)
+      render::post_notice("could not save HSS points");
+    editor_save_failed_ = true;
+  }
+}
+
+bool HsStoreFeature::editor_apply(Vec3 pos) noexcept {
+  if (!pos.bounded(game::kMaxWorldCoord)) {
+    render::post_notice("HSS point is out of range");
+    return false;
+  }
+  const auto held = editor_held_storage();
+  const auto result = set_storage_at(pos, held ? std::optional{held->key} : std::nullopt);
+  if (!result) {
+    render::post_notice(game::hookshot_error_str(result.error()));
+    return false;
+  }
+  return true;
+}
+
+void HsStoreFeature::editor_point_action() noexcept {
+  if (!editor_load_points()) {
+    render::post_notice("could not read HSS points");
+    return;
+  }
+  if (editor_action_ == EditorPointAction::Rename) {
+    editor_rename();
+    return;
+  }
+  if (editor_action_ == EditorPointAction::Delete) {
+    if (!editor_selected())
+      return;
+    if (!editor_confirm_delete_) {
+      editor_confirm_delete_ = true;
+      return;
+    }
+    for (usize i = editor_selection_; i + 1 < g_hss_editor_points.size(); ++i)
+      g_hss_editor_points[i] = g_hss_editor_points[i + 1];
+    g_hss_editor_points.pop_back();
+    if (editor_selection_ && editor_selection_ == g_hss_editor_points.size())
+      --editor_selection_;
+    editor_confirm_delete_ = false;
+    editor_mark_changed();
+    return;
+  }
+
+  const auto held = editor_held_storage();
+  (void)editor_create_point(held ? held->pos : Vec3{});
+}
+
+bool HsStoreFeature::editor_create_point(Vec3 pos) noexcept {
+  if (g_hss_editor_points.full()) {
+    render::post_notice("HSS points are full. Delete one first.");
+    return false;
+  }
+  HssPoint point{.pos = pos};
+  for (usize n = 1; n <= kHssPointsMax; ++n) {
+    point.name.clear();
+    point.name.cat("Hook ", n);
+    if (std::none_of(g_hss_editor_points.begin(), g_hss_editor_points.end(),
+                     [&](const HssPoint& other) { return other.name.view() == point.name.view(); }))
+      break;
+  }
+  if (!g_hss_editor_points.push_back(point))
+    return false;
+  editor_selection_ = g_hss_editor_points.size() - 1;
+  editor_mark_changed();
+  return true;
+}
+
+void HsStoreFeature::editor_create_at_current_point() noexcept {
+  if (!editor_load_points()) {
+    render::post_notice("could not read HSS points");
+    return;
+  }
+  if (editor_create_point(editor_coordinates().value_or(Vec3{})))
+    render::post_noticef("saved HSS point %s", editor_selected()->name.c_str());
+}
+
+void HsStoreFeature::editor_set_at_link() noexcept {
+  if (!editor_load_points()) {
+    render::post_notice("could not read HSS points");
+    return;
+  }
+  const auto link = game::link_actor();
+  const auto pos = link ? game::active_env().read_opt<Vec3>(link + game::off::kActorPos) : std::nullopt;
+  if (!pos || !pos->bounded(game::kMaxWorldCoord)) {
+    render::post_notice("Link's coordinates are unavailable");
+    return;
+  }
+  if (!editor_selected() && !editor_create_point(*pos))
+    return;
+  if (editor_update_point(*pos))
+    render::post_noticef("%s set at Link's coordinates", editor_selected()->name.c_str());
+}
+
+void HsStoreFeature::editor_change_step(int direction) noexcept {
+  editor_exponent_ = std::clamp(editor_exponent_ + direction, kHssStepMin, kHssStepMax);
+}
+
+void HsStoreFeature::editor_hotkeys(platform::InputArbitrator& arb) noexcept {
+  if (!set_storage_available())
+    return;
+  using app::Command;
+  const auto& binds = app::binds();
+  // Keep R visible to the item wheel. Keep masking the push chord if A is
+  // released before the D-pad after using a longer point or step shortcut.
+  for (const auto cmd : app::kHssEditorCommands)
+    if (binds.held(cmd))
+      arb.hide_from_game |= binds.mask(cmd) & ~platform::btn::R;
+
+  constexpr std::array moves = {
+      std::pair{Command::HssPushForward, HssPushDirection::Forward},
+      std::pair{Command::HssPushBackward, HssPushDirection::Backward},
+      std::pair{Command::HssPushLeft, HssPushDirection::Left},
+      std::pair{Command::HssPushRight, HssPushDirection::Right},
+  };
+  for (const auto& [cmd, direction] : moves) {
+    if (binds.triggered(cmd)) {
+      editor_push(direction);
+      return;
+    }
+  }
+  if (binds.triggered(Command::HssCreatePointHere)) {
+    editor_create_at_current_point();
+  } else if (binds.triggered(Command::HssSetPointAtLink)) {
+    editor_set_at_link();
+  } else if (binds.triggered(Command::HssDecreaseStep) || binds.triggered(Command::HssIncreaseStep)) {
+    editor_change_step(binds.triggered(Command::HssDecreaseStep) ? -1 : 1);
+    render::post_noticef("HSS step 1*10^%d m", editor_exponent_);
+  }
+}
+
+void HsStoreFeature::editor_rename() noexcept {
+  const auto* point = editor_selected();
+  if (!point)
+    return;
+  const usize selection = editor_selection_;
+  app::ui::open_text_input("rename HSS point", point->name.view(), kHssPointNameMax,
+                            app::core_settings().system_keyboard, [this, selection]() noexcept {
+    const auto name = app::ui::osk().text();
+    if (selection >= g_hss_editor_points.size() || !hss_point_name_valid(name))
+      return;
+    auto& chosen = g_hss_editor_points[selection];
+    if (chosen.name.view() != name) {
+      chosen.name.assign(name);
+      editor_mark_changed();
+    }
+  });
+}
+
+bool HsStoreFeature::editor_update_point(Vec3 pos) noexcept {
+  // The named point remains editable while its live controller is unavailable.
+  if (auto* point = editor_selected(); point && pos.bounded(game::kMaxWorldCoord)) {
+    point->pos = pos;
+    editor_mark_changed();
+  }
+  return editor_apply(pos);
+}
+
+void HsStoreFeature::editor_change_coordinate(usize axis, int direction) noexcept {
+  auto pos = editor_coordinates();
+  if (!pos) {
+    render::post_notice("hold HSS or select a saved point first");
+    return;
+  }
+  f32& value = hss_axis(*pos, axis);
+  const f32 next = static_cast<f32>(value + direction * hss_editor_step(editor_exponent_));
+  if (next != value) {
+    value = next;
+    editor_update_point(*pos);
+  }
+}
+
+void HsStoreFeature::editor_push(HssPushDirection direction) noexcept {
+  // A gameplay shortcut may be used before opening the editor this session.
+  if (!editor_load_points()) {
+    render::post_notice("could not read HSS points");
+    return;
+  }
+  const auto pos = editor_coordinates();
+  const auto facing = game::link_facing();
+  if (!pos || !facing) {
+    render::post_notice("HSS point or Link's facing is unavailable");
+    return;
+  }
+  const auto next = hss_editor_push(*pos, facing->fx, facing->fz,
+                                    hss_editor_step(editor_exponent_), direction);
+  if (!next) {
+    render::post_notice("cannot push HSS in this direction");
+    return;
+  }
+  if (next->x != pos->x || next->z != pos->z)
+    editor_update_point(*next);
+}
+
+void HsStoreFeature::build_editor(app::MenuBuilder& menu) noexcept {
+  editor_page_ = menu.page_id();
+  menu.on_enter([this]() noexcept {
+    editor_action_ = EditorPointAction::Create;
+    editor_confirm_delete_ = false;
+    if (!editor_load_points())
+      render::post_notice("could not read HSS points");
+  });
+  menu.dynamic_value("point", [this](StringSink& out) noexcept {
+    const auto label = editor_confirm_delete_ ? app::tr("Are you sure you want to delete?") :
+        app::tr(kPointActions[std::to_underlying(editor_action_)]);
+    out.cat("< ", label, " >");
+  }, true, [this]() noexcept { editor_point_action(); }, [this](int direction) noexcept {
+    constexpr int count = static_cast<int>(kPointActions.size());
+    const int current = std::to_underlying(editor_action_);
+    editor_action_ = static_cast<EditorPointAction>((current + direction + count) % count);
+    editor_confirm_delete_ = false;
+  }).activate_on_press().on_move([this](int) noexcept {
+    editor_confirm_delete_ = false;
+    return false;
+  }).hint("d-left/right: create, rename or delete a saved point, L: confirm the action");
+
+  menu.dynamic_value("", [this](StringSink& out) noexcept {
+    const auto* point = editor_selected();
+    out.cat("< ", point ? point->name.view() : app::tr("no saved HSS points"), " >");
+  }, true, [this]() noexcept {
+    if (const auto* point = editor_selected())
+      (void)editor_apply(point->pos);
+  }, [this](int dir) noexcept {
+    const usize count = g_hss_editor_points.size();
+    if (count)
+      editor_selection_ = (editor_selection_ + (dir < 0 ? count - 1 : 1)) % count;
+  }).activate_on_press().hint("d-left/right: browse saved points, L: set HSS");
+
+  constexpr std::array<std::string_view, 3> axes = {"x", "y", "z"};
+  for (usize axis = 0; axis < axes.size(); ++axis)
+    menu.dynamic_value(axes[axis], [this, axis](StringSink& out) noexcept {
+      auto pos = editor_coordinates().value_or(Vec3{});
+      char value[24]{};
+      std::snprintf(value, sizeof(value), "%.9g", static_cast<double>(hss_axis(pos, axis)));
+      out.cat("< ", std::string_view{value}, " >");
+    }, true, {}, [this, axis](int dir) noexcept { editor_change_coordinate(axis, dir); })
+      .activate_on_press()
+      .hint("d-left/right: move the HSS point by one step and update the saved point");
+
+  for (usize i = 0; i < kPushLabels.size(); ++i) {
+    menu.buttons(kPushLabels[i], 1, [this, i](int) noexcept {
+      editor_push(static_cast<HssPushDirection>(i));
+    }, [i](StringSink& out) noexcept {
+      const auto label = app::tr("push");
+      if (i == 0) {
+        out.cat(label, ":  ");
+      } else {
+        for (usize c = 0; c < label.size() + 3; ++c)
+          out.push_back(' ');
+      }
+      const auto direction = app::tr(kPushLabels[i]);
+      if (!direction.empty()) {
+        const char first = direction.front();
+        out.cat(first >= 'a' && first <= 'z' ? static_cast<char>(first - ('a' - 'A')) : first,
+                sv_slice(direction, 1));
+      }
+    }).grid().hint("L: push one step relative to Link's facing").log_label("");
+  }
+  menu.dynamic_value("step", [this](StringSink& out) noexcept {
+    out.cat("< 1*10^", editor_exponent_, " >");
+  }, true, {}, [this](int dir) noexcept {
+    editor_change_step(dir);
+  }).activate_on_press().hint("d-left/right: adjust the step exponent (-10 to 3)");
+
+  menu.action("set HSS at Link's coordinates", [this]() noexcept { editor_set_at_link(); })
+      .hint("L: set the selected point and live HSS at Link's feet, or create a point if the list is empty");
+  menu.back();
 }
 
 std::optional<HookshotState> HsStoreFeature::read_state() const noexcept {
@@ -537,6 +901,24 @@ void HsStoreFeature::weapon_frame(usize i) noexcept {
       dist_sq(*w.storage.pos,continuity->pos)<=0.001f*0.001f;
   if (w.pending_load_storage && w.storage.state==game::HookshotStorage::Empty)
     w.storage.state=game::HookshotStorage::Unknown;
+  if (w.contact_refresh != ContactRefresh::Live) {
+    if (w.have() != 1) {
+      w.contact_refresh = ContactRefresh::Live;
+    } else {
+      const auto gd = game::active_gamedata();
+      if (gd && (gd->game_paused() || gd->game_pausing())) {
+        w.contact_refresh = ContactRefresh::Paused;
+      } else {
+        // Allow a gameplay update after the pause flags first clear.
+        w.contact_refresh = w.contact_refresh == ContactRefresh::Paused
+            ? ContactRefresh::Resuming : ContactRefresh::Live;
+      }
+      if (w.contact_refresh != ContactRefresh::Live) {
+        w.storage.contact.reset();
+        w.storage.hookable.reset();
+      }
+    }
+  }
   if (load_confirmed)
     platform::log_printf("HSS load: %s confirmed after save reload at %.5f %.5f %.5f",name,
         double(w.storage.pos->x),double(w.storage.pos->y),double(w.storage.pos->z));
@@ -1192,6 +1574,7 @@ void HsStoreFeature::log_completed_aim_shot() noexcept {
 }
 
 void HsStoreFeature::on_frame(bool menu_open) noexcept {
+  editor_frame(menu_open);
   game::hss_predictor_set_diagnostic_logging(log_native);
   game::hss_predictor_set_rejected_body_logging(log_rejected_bodies);
   // Sample the native state before any Force HSS hit or synthetic load write.
@@ -1235,7 +1618,10 @@ void HsStoreFeature::on_input(platform::InputArbitrator& arb) noexcept {
     arb.test_buttons &= ~platform::btn::B;
     pressing_b_ = false;
   }
-  if (force_ != Force::Load || arb.block_game || arb.hold_game || arb.freecam_game)
+  if (arb.block_game || arb.hold_game || arb.freecam_game)
+    return;
+  editor_hotkeys(arb);
+  if (force_ != Force::Load)
     return;
 
   for (auto& w : track_) {
@@ -1297,6 +1683,7 @@ void HsStoreFeature::fill_status_hud(render::HssFrame& hud) noexcept {
     // Position and contact must describe the same weapon on the same frame.
     hud.contact = w.storage.contact;
     hud.hookable = w.storage.hookable;
+    hud.contact_pending = w.contact_refresh != ContactRefresh::Live;
     const auto& p = w.storage.pos;
     if (!p || !show_status_coordinates)
       break;
@@ -1328,6 +1715,76 @@ std::optional<Vec3> HsStoreFeature::hook_pos() const noexcept {
   if (!have_hook_far_)
     return std::nullopt;
   return hook_far_;
+}
+
+void HsStoreFeature::draw_capsules(render::Overlay3D& ov, Vec3 link) const noexcept {
+  ov.set_source(render::OverlaySource::HookshotCapsule);
+  // Wireframe rings, tube and hemispherical end caps; cyan = live,
+  // green = held storage, amber = predicted stationary capsule.
+  auto capsule = [&](const game::HookshotBodyCapsule& c,u32 color) noexcept {
+    // Held geometry is a world-space marker, not limited to 40m from Link.
+    if (c.stored) {
+      if (!c.a.bounded(game::kMaxWorldCoord) || !c.b.bounded(game::kMaxWorldCoord)) return;
+    } else if (!near_link(c.a,link) || !near_link(c.b,link)) return;
+    const Vec3 axis=(c.b-c.a).normalized();
+    if (axis.len_sq()<0.5f) return;
+    const Vec3 p=axis.cross(axis.y>0.9f || axis.y<-0.9f ? Vec3{1,0,0}:Vec3{0,1,0}).normalized();
+    const Vec3 q=axis.cross(p);
+    // Fixed 30-degree rings and 15-degree meridians. Avoid compiler
+    // fusion into an unimported sincosf in the injected module.
+    constexpr int n=12, half=6;
+    constexpr std::array<f32,n> ring_cos{1,.8660254f,.5f,0,-.5f,-.8660254f,
+                                        -1,-.8660254f,-.5f,0,.5f,.8660254f};
+    constexpr std::array<f32,n> ring_sin{0,.5f,.8660254f,1,.8660254f,.5f,
+                                         0,-.5f,-.8660254f,-1,-.8660254f,-.5f};
+    constexpr std::array<f32,half+1> cap_cos{1,.9659258f,.8660254f,.7071068f,.5f,.2588190f,0};
+    constexpr std::array<f32,half+1> cap_sin{0,.2588190f,.5f,.7071068f,.8660254f,.9659258f,1};
+    auto radial=[&](int i) noexcept {
+      return p*ring_cos[i%n]+q*ring_sin[i%n];
+    };
+    for (int i=0;i<n;++i) {
+      const Vec3 r=radial(i)*c.radius, next=radial(i+1)*c.radius;
+      ov.line(c.a+r,c.a+next,color,false);
+      ov.line(c.b+r,c.b+next,color,false);
+      if (i%3==0) {
+        ov.line(c.a+r,c.b+r,color,false);
+        for (int end=0;end<2;++end) {
+          const Vec3 center=end?c.b:c.a, d=end?axis:-axis;
+          Vec3 prev=center+r;
+          for (int j=1;j<=half;++j) {
+            const Vec3 v=center+r*cap_cos[j]+d*(c.radius*cap_sin[j]);
+            ov.line(prev,v,color,false);
+            prev=v;
+          }
+        }
+      }
+    }
+  };
+  for (usize i=0;i<game::kHookshotWeapons.size();++i) {
+    if (const auto c=game::read_hookshot_body(game::active_env(),game::kHookshotWeapons[i].key,storage_continuity(i)))
+      capsule(*c,c->stored?0xFF50E080u:0xFF50D8FFu);
+    else if (carried_storage(i) && retained_[i]->capsule)
+      capsule(*retained_[i]->capsule,0xFFFFB84Du);
+  }
+  // Optional forecast only when the predictor has a fresh aim point
+  // and a verified native shape; independent live viewer otherwise.
+  if (show_predictor && aim_marker_ && aim_capsule_)
+    if (const auto c=game::hookshot_stationary_capsule(*aim_marker_,*aim_capsule_))
+      capsule(*c,0xFFFFB84Du);
+  ov.set_source(render::OverlaySource::Other);
+}
+
+void HsStoreFeature::refresh_paused_capsule(render::Overlay3DList& list) noexcept {
+  if (!capsule_overlay_dirty_ || !list.has_camera)
+    return;
+  const auto link = game::link_drawn_pos();
+  if (!link)
+    return;
+
+  list.lines.erase_if([](const render::OverlayLine& line) noexcept { return line.hookshot_capsule(); });
+  render::Overlay3D ov(list);
+  draw_capsules(ov, *link);
+  capsule_overlay_dirty_ = false;
 }
 
 void HsStoreFeature::on_overlay(render::Overlay3D& ov) noexcept {
@@ -1368,58 +1825,8 @@ void HsStoreFeature::on_overlay(render::Overlay3D& ov) noexcept {
   if (show_predictor && aim_marker_ && near_link(*aim_marker_, *link))
     cross(*aim_marker_, 0.10f, 0xFFFFB84Du);
   if (show_hookshot_hitbox) {
-    // Wireframe rings, tube and hemispherical end caps; cyan = live,
-    // green = held storage, amber = predicted stationary capsule.
-    auto capsule = [&](const game::HookshotBodyCapsule& c,u32 color) noexcept {
-      // Held geometry is a world-space marker, not limited to 40m from Link.
-      if (c.stored) {
-        if (!c.a.bounded(game::kMaxWorldCoord) || !c.b.bounded(game::kMaxWorldCoord)) return;
-      } else if (!near_link(c.a,*link) || !near_link(c.b,*link)) return;
-      const Vec3 axis=(c.b-c.a).normalized();
-      if (axis.len_sq()<0.5f) return;
-      const Vec3 p=axis.cross(axis.y>0.9f || axis.y<-0.9f ? Vec3{1,0,0}:Vec3{0,1,0}).normalized();
-      const Vec3 q=axis.cross(p);
-      // Fixed 30-degree rings and 15-degree meridians. Avoid compiler
-      // fusion into an unimported sincosf in the injected module.
-      constexpr int n=12, half=6;
-      constexpr std::array<f32,n> ring_cos{1,.8660254f,.5f,0,-.5f,-.8660254f,
-                                          -1,-.8660254f,-.5f,0,.5f,.8660254f};
-      constexpr std::array<f32,n> ring_sin{0,.5f,.8660254f,1,.8660254f,.5f,
-                                           0,-.5f,-.8660254f,-1,-.8660254f,-.5f};
-      constexpr std::array<f32,half+1> cap_cos{1,.9659258f,.8660254f,.7071068f,.5f,.2588190f,0};
-      constexpr std::array<f32,half+1> cap_sin{0,.2588190f,.5f,.7071068f,.8660254f,.9659258f,1};
-      auto radial=[&](int i) noexcept {
-        return p*ring_cos[i%n]+q*ring_sin[i%n];
-      };
-      for (int i=0;i<n;++i) {
-        const Vec3 r=radial(i)*c.radius, next=radial(i+1)*c.radius;
-        ov.line(c.a+r,c.a+next,color,false);
-        ov.line(c.b+r,c.b+next,color,false);
-        if (i%3==0) {
-          ov.line(c.a+r,c.b+r,color,false);
-          for (int end=0;end<2;++end) {
-            const Vec3 center=end?c.b:c.a, d=end?axis:-axis;
-            Vec3 prev=center+r;
-            for (int j=1;j<=half;++j) {
-              const Vec3 v=center+r*cap_cos[j]+d*(c.radius*cap_sin[j]);
-              ov.line(prev,v,color,false);
-              prev=v;
-            }
-          }
-        }
-      }
-    };
-    for (usize i=0;i<game::kHookshotWeapons.size();++i) {
-      if (const auto c=game::read_hookshot_body(game::active_env(),game::kHookshotWeapons[i].key,storage_continuity(i)))
-        capsule(*c,c->stored?0xFF50E080u:0xFF50D8FFu);
-      else if (carried_storage(i) && retained_[i]->capsule)
-        capsule(*retained_[i]->capsule,0xFFFFB84Du);
-    }
-    // Optional forecast only when the predictor has a fresh aim point
-    // and a verified native shape; independent live viewer otherwise.
-    if (show_predictor && aim_marker_ && aim_capsule_)
-      if (const auto c=game::hookshot_stationary_capsule(*aim_marker_,*aim_capsule_))
-        capsule(*c,0xFFFFB84Du);
+    draw_capsules(ov, *link);
+    capsule_overlay_dirty_ = false;
   }
   if (!show_overlay)
     return;
@@ -1474,6 +1881,8 @@ void HsStoreFeature::on_menu(app::MenuBuilder& root) noexcept {
       sub.setting_toggle("show stored coordinates", show_status_coordinates)
           .indent(2).hint("show the actual stored HSS position under its status.");
       if (set_storage_available()) {
+        sub.submenu("HSS editor", [this](app::MenuBuilder& editor) noexcept { build_editor(editor); })
+            .hint("set and edit live hookshot storage and keep named points between sessions");
         sub.setting_toggle("HSS predictor", show_predictor)
             .hint("predict HSS using the native collision engine. Fire hookshot once to initialize. Works with or without force hookshot storage.");
         sub.setting_toggle("show predicted coordinates", show_aim_coordinates)

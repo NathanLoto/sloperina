@@ -6,13 +6,17 @@
 #include "app/feature.hpp"
 #include "core/math.hpp"
 #include "core/string.hpp"
+#include "features/link/hss_points.hpp"
 #include "game/hookshot.hpp"
 #include "game/hss_native_predictor.hpp"
 #include "game/camera.hpp"
 #include "game/link.hpp"
 #include "game/phive.hpp"
 
-namespace gz::render { struct HssFrame; }
+namespace gz::render {
+struct HssFrame;
+struct Overlay3DList;
+}
 
 namespace gz::features {
 
@@ -101,6 +105,7 @@ class HsStoreFeature final : public app::Feature {
   void on_input(platform::InputArbitrator& arb) noexcept override;
   void on_ui_frame(render::UiFrame& ui) noexcept override;
   void on_overlay(render::Overlay3D& ov) noexcept override;
+  void refresh_paused_capsule(render::Overlay3DList& list) noexcept;
   void on_menu(app::MenuBuilder& root) noexcept override;
   void on_settings(app::SettingsVisitor& v) noexcept override;
   std::span<const app::FeatureVerb> remote_verbs() const noexcept override;
@@ -116,7 +121,7 @@ class HsStoreFeature final : public app::Feature {
   std::optional<Vec3> hook_pos() const noexcept;
   bool force_available() const noexcept;
   bool set_storage_available() const noexcept;
-  Result<void, game::HookshotError> set_storage_at(Vec3 pos) noexcept;
+  Result<void, game::HookshotError> set_storage_at(Vec3 pos, std::optional<u32> key = {}) noexcept;
   void sync_storage_state(u32 weapon_key, bool stored, bool preserve_accuracy = false) noexcept;
 
   bool show_overlay = false;
@@ -139,7 +144,40 @@ class HsStoreFeature final : public app::Feature {
   enum class Force : u8 { Off, Hit, Load };
   Force force_ = Force::Off;
   bool pressing_b_ = false;
+  bool capsule_overlay_dirty_ = false;
   void set_force(Force mode) noexcept;
+  void draw_capsules(render::Overlay3D& ov, Vec3 link) const noexcept;
+
+  struct EditorStorage { u32 key; Vec3 pos; };
+  usize editor_selection_ = 0;
+  i32 editor_exponent_ = 0;
+  u16 editor_page_ = 0xFFFFu;
+  u32 editor_save_ticks_ = 0;
+  bool editor_loaded_ = false;
+  bool editor_dirty_ = false;
+  bool editor_save_failed_ = false;
+  enum class EditorPointAction : u8 { Create, Rename, Delete };
+  EditorPointAction editor_action_ = EditorPointAction::Create;
+  bool editor_confirm_delete_ = false;
+
+  std::optional<EditorStorage> editor_held_storage() const noexcept;
+  HssPoint* editor_selected() noexcept;
+  std::optional<Vec3> editor_coordinates() const noexcept;
+  bool editor_load_points() noexcept;
+  void editor_mark_changed() noexcept;
+  void editor_frame(bool menu_open) noexcept;
+  bool editor_apply(Vec3 pos) noexcept;
+  void editor_point_action() noexcept;
+  bool editor_create_point(Vec3 pos) noexcept;
+  void editor_create_at_current_point() noexcept;
+  void editor_set_at_link() noexcept;
+  void editor_hotkeys(platform::InputArbitrator& arb) noexcept;
+  void editor_change_step(int direction) noexcept;
+  void editor_rename() noexcept;
+  void editor_change_coordinate(usize axis, int direction) noexcept;
+  void editor_push(HssPushDirection direction) noexcept;
+  bool editor_update_point(Vec3 pos) noexcept;
+  void build_editor(app::MenuBuilder& menu) noexcept;
 
   // Only keep the position across this shot. The addresses identify the original
   // scene and weapon record and are never dereferenced after capture.
@@ -162,9 +200,12 @@ class HsStoreFeature final : public app::Feature {
     bool saw_save=false;
   };
 
+  enum class ContactRefresh : u8 { Live, Paused, Resuming };
+
   struct Track {
     uptr rec = 0;  // identity only, look it up again each frame
     game::HookshotStorage storage{};
+    ContactRefresh contact_refresh = ContactRefresh::Live;
     std::optional<Vec3> traced_contact{};
     int have() const noexcept {
       if (!rec || storage.state == game::HookshotStorage::Unknown)

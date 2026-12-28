@@ -81,10 +81,21 @@ enum class Command : u8 {
   Title,
   Freecam,
   Equips,
+  HssPushForward,
+  HssPushBackward,
+  HssPushLeft,
+  HssPushRight,
+  HssDecreaseStep,
+  HssIncreaseStep,
+  HssCreatePointHere,
+  HssSetPointAtLink,
   Count,
 };
 
 inline constexpr usize kCommandCount = std::to_underlying(Command::Count);
+inline constexpr std::array kHssEditorCommands = {
+    Command::HssPushForward, Command::HssPushBackward, Command::HssPushLeft, Command::HssPushRight,
+    Command::HssDecreaseStep, Command::HssIncreaseStep, Command::HssCreatePointHere, Command::HssSetPointAtLink};
 
 struct CommandMeta {
   Command id;
@@ -163,6 +174,22 @@ inline constexpr std::array<CommandMeta, kCommandCount> kCommandMeta = {{
     {Command::Freecam, "bind_freecam", "free camera on/off", CommandGroup::Debug, false, false,
      pack_bind(btn_idx::R, btn_idx::RsUp)},
     {Command::Equips, "bind_equips", "equips", CommandGroup::Link, false, false, kBindNone},
+    {Command::HssPushForward, "bind_hss_push", "push HSS forward", CommandGroup::Link, false, true,
+     pack_bind(btn_idx::R, btn_idx::X, btn_idx::DUp)},
+    {Command::HssPushBackward, "bind_hss_push_backward", "push HSS backward", CommandGroup::Link, false, true,
+     pack_bind(btn_idx::R, btn_idx::X, btn_idx::DDown)},
+    {Command::HssPushLeft, "bind_hss_push_left", "push HSS left", CommandGroup::Link, false, true,
+     pack_bind(btn_idx::R, btn_idx::X, btn_idx::DLeft)},
+    {Command::HssPushRight, "bind_hss_push_right", "push HSS right", CommandGroup::Link, false, true,
+     pack_bind(btn_idx::R, btn_idx::X, btn_idx::DRight)},
+    {Command::HssDecreaseStep, "bind_hss_decrease_step", "decrease HSS step", CommandGroup::Link, false, true,
+     pack_bind(btn_idx::R, btn_idx::X, btn_idx::A, btn_idx::DLeft)},
+    {Command::HssIncreaseStep, "bind_hss_increase_step", "increase HSS step", CommandGroup::Link, false, true,
+     pack_bind(btn_idx::R, btn_idx::X, btn_idx::A, btn_idx::DRight)},
+    {Command::HssCreatePointHere, "bind_hss_set_new_point", "create HSS point", CommandGroup::Link, false, true,
+     pack_bind(btn_idx::R, btn_idx::X, btn_idx::A, btn_idx::DUp)},
+    {Command::HssSetPointAtLink, "bind_hss_set_point_at_link", "set HSS point at Link's feet", CommandGroup::Link, false, true,
+     pack_bind(btn_idx::R, btn_idx::X, btn_idx::A, btn_idx::DDown)},
 }};
 
 // Every row's id must match its index: lookups index kCommandMeta by Command directly.
@@ -214,6 +241,7 @@ class BindManager {
   // down, a bind holding it, or its buttons still down when it stopped (frame advance's taps).
   bool cancelled(Command cmd) const noexcept { return at(cmd).cancelled_now; }
   bool active(Command cmd) const noexcept { return at(cmd).active_frames > 0 || at(cmd).fired > 0; }
+  bool held(Command cmd) const noexcept { return held(cmd, held_now_); }
   bool held(Command cmd, u32 cur_held) const noexcept {
     if (at(cmd).fired > 0)
       return true;

@@ -20,6 +20,7 @@
 #include "features/debug/frametrace.hpp"
 #include "features/debug/freecam.hpp"
 #include "features/debug/placer.hpp"
+#include "features/link/hsstore.hpp"
 #include "features/link/levitate.hpp"
 #include "features/link/title.hpp"
 #include "features/saves/savebackup.hpp"
@@ -30,6 +31,7 @@
 #include "game/camera.hpp"
 #include "game/env.hpp"
 #include "game/game_patch.hpp"
+#include "game/hookshot.hpp"
 #include "game/hss_native_predictor.hpp"
 #include "game/gamedata.hpp"
 #include "game/link.hpp"
@@ -385,6 +387,9 @@ void command_context(BindManager& bm, bool open) noexcept {
   const bool placing = (placer_on() || freecam_on()) && !open;
   for (const CommandMeta& meta : kCommandMeta)
     bm.set_enabled(meta.id, meta.group == CommandGroup::Menu ? open : !open && !placing);
+  const bool hss_editor_enabled = !open && !placing && game::hookshot_apply_supported(game::active_env());
+  for (const auto cmd : kHssEditorCommands)
+    bm.set_enabled(cmd, hss_editor_enabled);
   bm.set_enabled(Command::MenuOpen, true);
   bm.set_enabled(Command::FrameAdvance, cs.frame_advance && !open && !placer_on());  // (the free camera's too)
   bm.set_enabled(Command::FrameRun, cs.frame_advance && !placing);
@@ -860,9 +865,8 @@ bool world_overlays_hidden() noexcept {
   return gd->game_menu_screen() || core_settings().hide_world_over_item_wheel;
 }
 
-// While the game is paused the last overlay frame stays, with the scene depth it was drawn with.
-// It fades out over kOverlayFadeFrames where the overlays are hidden and fades in again after; the
-// hitboxes fade out while paused.
+// While paused, keep the last overlay frame and its scene depth. World overlays fade where hidden.
+// The hookshot capsule stays visible over the item wheel and redraws after a storage edit.
 constexpr f32 kOverlayFadeFrames = 20.0f;
 constinit f32 g_ov_fade = 1.0f;
 constinit f32 g_ov_hit_fade = 1.0f;
@@ -896,10 +900,12 @@ void publish_overlay3d() noexcept {
   }
 
   if (paused && g_ov_started) {
+    auto& hsstore = features::hsstore_feature();
+    const bool keep_capsule = !gd->game_menu_screen() && hsstore.show_hookshot_hitbox;
     g_ov_fade = fade_toward(g_ov_fade, !world_overlays_hidden());
     g_ov_hit_fade = fade_toward(g_ov_hit_fade, false);
-    render::scene_depth_set_keep_last(g_ov_fade > 0.0f);
-    if (g_ov_fade <= 0.0f) {
+    render::scene_depth_set_keep_last(g_ov_fade > 0.0f || keep_capsule);
+    if (g_ov_fade <= 0.0f && !keep_capsule) {
       if (g_ov_cleared)
         return;
       ch.write_buf().clear();
@@ -910,6 +916,12 @@ void publish_overlay3d() noexcept {
     auto& kept = ch.write_buf_carry();
     kept.fade = g_ov_fade;
     kept.hit_fade = g_ov_hit_fade;
+    kept.keep_hookshot_capsule = keep_capsule;
+    if (g_ov_fade <= 0.0f)
+      kept.retain_hookshot_capsule();
+    if (keep_capsule)
+      hsstore.refresh_paused_capsule(kept);
+    g_ov_cleared = false;
     ch.publish();
     return;
   }

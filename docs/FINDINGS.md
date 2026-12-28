@@ -1824,6 +1824,26 @@ and **safety flags** watches read it (`game/safety_mgr.cpp`).
   useful stored pull in the attempted setups. The static material rule is not a general rule for
   enemies; actor-specific selection is not yet resolved.
 
+#### Editing held HSS with the item wheel open (1.0.0; disassembled and tested in Lichii)
+
+- **What the pause changes.** The L/R item wheel requests [GamePause](#91-pausing-the-pause-manager).
+  The usual Bullet physics update stops. The editor can move the capsule during the pause, but
+  an empty or stale contact set after the move cannot describe the new point.
+- **Refreshing one Bullet.** `refresh_paused_hookshot_contacts` in `game/hookshot.cpp` invokes
+  the game's `BulletController::update` at `main+0x386C380` under the Bullet manager's light
+  semaphore at `manager+0x80`, as the synchronous native loop does. It checks the item-wheel state,
+  the registered idle Bullet, its capsule position and contact-set layout. The normal Hookshot
+  and Longshot both have a contact receiver at `physics root+0x678`, reached through `bullet+0x130`.
+  That receiver has vtable `main+0x4BCB998` and was confirmed on both weapons in Lichii.
+- **What the HUD reports.** A successful refresh reads the moved Bullet's native contact set at
+  once, while the wheel is still open. The material and actor limits above apply. When the
+  refresh cannot run, the HUD shows **pending** until a gameplay physics update can supply
+  contacts. The log gives the reason under `HSS item wheel contact` when it changes.
+- **Controls and drawing.** The editor consumes the shortcut buttons while leaving the held R
+  input visible to the game. The item wheel stays open during the edit. The capsule overlay
+  redraws at the new point using the saved camera of the paused overlay. See the
+  [editor controls](HOOKSHOT-STORAGE.md#editing-a-stored-point).
+
 #### Predicting HSS while aiming (1.0.0; disassembly and live comparison)
 
 - **What position to query:** for the early-cancel storage setup the point is near Link's hands at

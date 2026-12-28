@@ -69,6 +69,15 @@ checks = {
     "stationary narrow collector cleanup": (0x39cb8cc, "209300f00809088b005041f902e97bd3080040f9081140f900013fd6"),
     "stationary target mode select minimum": (0x39cdb0c, "1f011a6b08b19a1a"),
     "motion mode getter": (0x386bb40, "00f840b9c0035fd6"),
+    "Bullet manager pointer": (0x386ba38, "68ad009008412e91080140f9086140f9009d40f9"),
+    "Bullet manager synchronous update": (0x3857568, "00000291b1350e94750e40f974420091bf0214eba0000054a00a40f97f530094"),
+    "Bullet manager releases its semaphore": (0x385759c, "21008052fd7bc3a8ff2303d5a6350e14"),
+    "Bullet manager semaphore calls": (0x3be4c30, "b08300d0113642f910a2119120021fd6b08300d0113a42f910c2119120021fd6"),
+    "Bullet update": (0x386c380, "7f2303d5ff0305d1eb2b0c6de9230d6d"),
+    "Bullet capsule dispatch": (0x386c514, "cf840594"),
+    "Bullet contact receiver binding": (0xc42994, "410540f93f0308eb28339f9a087d0b9b206968f84aa9b094"),
+    "Bullet contact receiver accessor": (0x386cec0, "009840f9c0035fd6"),
+    "Bullet contact receiver copy call": (0x386c9c8, "082140f900013fd6e10314aae20315aae303162a693bfe97"),
     "shape handle raw getter": (0x5836e0, "000440f9c0035fd6"),
     "first processed pair converter": (0x39cb53c, "e0c30391e4031f2a0101148b760a0094"),
     "second processed pair converter": (0x39cb738, "e38b4ba9e0c30391e10319aae4031f2a2e0a0094e94301bd"),
@@ -102,6 +111,10 @@ for start in dict.fromkeys((data_file,data_mem+0x100)):
         break
 if data is None:
     parser.error("uncompressed data segment hash mismatch")
+receiver_slots = struct.unpack_from("<4Q", data, 0x4bcb998 - data_mem)
+if receiver_slots != (0x37fbd80, 0x37fbd90, 0x4e1c90, 0x37fbd60):
+    parser.error("unexpected Hookshot contact receiver vtable")
+print("Verified Hookshot contact receiver vtable: main+0x4bcb998")
 slots=(0x1682864,0x39bc710,0x39bc7a0,0x39bc850,0x19604fc,0x16e9f68,0x3847a0,0x16e9f64)
 off=0x4bed630-data_mem
 if not (0<=off<=len(data)-64) or struct.unpack_from("<8Q",data,off)!=slots:

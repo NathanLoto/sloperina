@@ -147,6 +147,9 @@ void emit_lines(const View& v, usize budget) noexcept {
       if (quad_count() + 1u >= g_quad_end)
         return;
       const auto& ln = v.ov.lines[i];
+      const f32 fade = v.ov.line_fade(ln);
+      if (fade <= 0.0f)
+        continue;
       auto proj = clip_and_project_line(v.ov.view_proj, ln.a, ln.b, v.tex_w, v.tex_h);
       if (!proj.has_value())
         continue;
@@ -158,8 +161,7 @@ void emit_lines(const View& v, usize budget) noexcept {
       }
       GpuColor col = rgba_to_gpu(ln.rgba);
       const f32 far = std::clamp((proj->near - kFadeFrom) / kFadeOver, 0.0f, 1.0f);
-      col.a *= (1.0f - (1.0f - kFadeTo) * far) * (pass ? 1.0f : kGlowAlpha) * v.ov.fade *
-               (ln.hit ? v.ov.hit_fade : 1.0f);
+      col.a *= (1.0f - (1.0f - kFadeTo) * far) * (pass ? 1.0f : kGlowAlpha) * fade;
       if (col.a <= 0.0f)
         continue;
       const f32 w = (pass ? kLineW : kGlowW) * v.px_scale;
